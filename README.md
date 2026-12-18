@@ -140,8 +140,23 @@ butter push -b main     # sends main, its reviews, and redacted timelines
 butter push --release v1.0   # sends a release, once its commit is on the host
 ```
 
-Pushing signs in with your SSH key: `[sync] key` in your config, or
-`~/.ssh/id_ed25519.pub`, signed through ssh-agent. Fetching never moves
+Pushing signs in with an SSH key. Without one configured, butter uses
+`~/.ssh/id_ed25519` if your SSH agent holds it, else the agent's only key,
+else the `~/.ssh/id_ed25519` file; `butter remote key` shows which. To
+choose, set it in `~/.config/butter/butter.toml`:
+
+```toml
+[sync]
+# A key file, the public key itself as a password manager shows it, or the
+# SHA256: fingerprint of a key in the agent.
+key = "SHA256:hlQd..."
+# The agent to ask, if not $SSH_AUTH_SOCK, such as 1Password's.
+agent = "~/.1password/agent.sock"
+# A signer that takes ssh-keygen's arguments, such as 1Password's.
+program = "/opt/1Password/op-ssh-sign"
+```
+
+Only the global config can set `agent` and `program`. Fetching never moves
 your own bookmarks or working copies. Once a reviewed change's whole
 timeline is on the host, butter drops its local copy.
 

@@ -321,6 +321,17 @@ Butter resolves config from the repository's main directory, not from the
 workspace directory. Workspaces live under `~/.butter`, outside `~/dev` or
 `~/work`, so looking upward from a workspace would miss those files.
 
+Signing in to a host takes an SSH key, set by `[sync] key`, or a
+remote's own: a key file, the public key itself, or the `SHA256:`
+fingerprint of a key in the agent. A key the agent holds is signed with
+through it, so keys kept in a password manager such as 1Password work
+without a key file. Without one, butter takes `~/.ssh/id_ed25519` if the
+agent holds it, else the agent's only key, else that file, since a
+password manager's keys are only in the agent. `[sync] agent` names the
+agent's socket, and `[sync] program` a signer that takes `ssh-keygen -Y
+sign`'s arguments; only the global config can set them, since butter runs
+the program. `butter remote key` shows which key and signer a remote gets.
+
 Name and email are claims, as in Git, and anyone can set them. The review key
 is what proves a person reviewed something. The host links each review key to
 an account.
