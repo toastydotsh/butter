@@ -15,7 +15,9 @@ use crate::diff::{diff_trees, is_binary};
 use crate::error::{Error, Result};
 use crate::merge::{edits, lines};
 use crate::repo::Repo;
-use crate::rewrite::{OnConflict, Plan, execute, finish, immutable};
+use crate::rewrite::{
+    Graph, OnConflict, Plan, check_rewritable_in, execute_in, finish, immutable_in,
+};
 use crate::tree::{FileEntry, lookup};
 
 /// What [`absorb`] did.
@@ -46,8 +48,11 @@ struct Origin {
 /// Moves hunks of `from`'s changes, or only those in `paths`, into the
 /// commits below that wrote the lines they replace.
 pub fn absorb(repo: &mut Repo, from: ObjectId, paths: &[Vec<u8>]) -> Result<Absorbed> {
+    let graph = Graph::load(repo)?;
+    // Its changes leave it, so it's rewritten too.
+    check_rewritable_in(repo, &graph, &[from], false)?;
     let source = repo.read_commit(&from)?;
-    let stack = stack_below(repo, &source)?;
+    let stack = stack_below(repo, &graph, &source)?;
     let Some(parent) = stack.first() else {
         return Ok(Absorbed::default());
     };
@@ -137,7 +142,7 @@ pub fn absorb(repo: &mut Repo, from: ObjectId, paths: &[Vec<u8>]) -> Result<Abso
         plan.trees.insert(*id, tree);
         paths_by_commit.push((*id, files.keys().cloned().collect::<Vec<_>>()));
     }
-    let rewritten = execute(repo, &plan, OnConflict::Refuse)?;
+    let rewritten = execute_in(repo, &graph, &plan, OnConflict::Refuse)?;
     let short: String = source.change_id.to_letters().chars().take(8).collect();
     finish(
         repo,
@@ -155,8 +160,8 @@ pub fn absorb(repo: &mut Repo, from: ObjectId, paths: &[Vec<u8>]) -> Result<Abso
 /// The commits below `source` that can take hunks, nearest first: its
 /// first parents, stopping at the root, a merge, a published commit, or
 /// another workspace's working copy.
-fn stack_below(repo: &Repo, source: &Commit) -> Result<Vec<(ObjectId, Commit)>> {
-    let immutable = immutable(repo)?;
+fn stack_below(repo: &Repo, graph: &Graph, source: &Commit) -> Result<Vec<(ObjectId, Commit)>> {
+    let immutable = immutable_in(repo, graph);
     let others: HashSet<ObjectId> = repo
         .view()
         .workspaces

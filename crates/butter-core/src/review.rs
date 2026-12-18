@@ -822,7 +822,7 @@ mod tests {
         let child = edit(&mut setup, "a", "one");
         review(&setup, &child).unwrap();
 
-        describe(&mut setup.repo, parent, "Parent".to_owned()).unwrap();
+        describe(&mut setup.repo, parent, "Parent".to_owned(), true).unwrap();
         let rebased = setup.repo.working_copy_commit_id().unwrap();
         assert_ne!(rebased, child);
         assert_eq!(reviewed_by(&setup, &rebased), ["Mohammad"]);

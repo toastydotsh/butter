@@ -51,15 +51,13 @@ pub fn edits<'a>(base: &[&'a [u8]], other: &[&'a [u8]]) -> Vec<Edit<'a>> {
 }
 
 /// Whether `edit` can't be applied apart from a group of edits spanning
-/// base lines `span`: they change the same lines, or an insertion touches
-/// the other, so the order of the two is ambiguous.
+/// base lines `span`: they change the same lines, or lines next to each
+/// other. Two diffs can align one change to different copies of a repeated
+/// line, such as a blank one, so changes that abut are compared as a whole,
+/// as git and jj do, rather than both applied.
 fn touches(span: &Range<usize>, edit: &Edit) -> bool {
     let range = &edit.range;
-    if range.start < span.end && span.start < range.end {
-        return true;
-    }
-    let inserts = range.is_empty() || span.is_empty();
-    inserts && range.start <= span.end && span.start <= range.end
+    range.start <= span.end && span.start <= range.end
 }
 
 /// `base` lines `span` with `edits`, all inside it, applied.
@@ -311,10 +309,10 @@ mod tests {
             merge(base, "A\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n").as_deref(),
             Some("A\nb\nc\nd\nE\n")
         );
-        // Neighbouring lines, each changed by one side.
+        // Lines apart, each changed by one side.
         assert_eq!(
-            merge(base, "a\nB\nc\nd\ne\n", "a\nb\nC\nd\ne\n").as_deref(),
-            Some("a\nB\nC\nd\ne\n")
+            merge(base, "a\nB\nc\nd\ne\n", "a\nb\nc\nD\ne\n").as_deref(),
+            Some("a\nB\nc\nD\ne\n")
         );
         // The same change on both sides is taken once.
         assert_eq!(
@@ -342,6 +340,11 @@ mod tests {
         assert_eq!(merge(base, "a\nX\nc\n", "a\nY\nc\n"), None);
         // Insertions at the same place.
         assert_eq!(merge(base, "a\nX\nb\nc\n", "a\nY\nb\nc\n"), None);
+        // Neighbouring lines, each changed by one side.
+        assert_eq!(merge("a\nb\nc\nd\n", "a\nB\nc\nd\n", "a\nb\nC\nd\n"), None);
+        // Each side deleted one of two blank lines, which a diff can align
+        // to either.
+        assert_eq!(merge("x\n\n\ny\n", "x\n\ny\n", "X\n\ny\n"), None);
         // An insertion right beside the other side's change.
         assert_eq!(merge(base, "a\nX\nb\nc\n", "a\nB\nc\n"), None);
         // Both added the file differently.
@@ -350,11 +353,16 @@ mod tests {
 
     #[test]
     fn a_missing_last_newline_survives() {
-        assert_eq!(merge("a\nb", "A\nb", "a\nB").as_deref(), Some("A\nB"));
+        assert_eq!(
+            merge("a\nb\nc", "A\nb\nc", "a\nb\nc!").as_deref(),
+            Some("A\nb\nc!")
+        );
         assert_eq!(
             merge("a\nb\nc", "A\nb\nc", "a\nb\nC").as_deref(),
             Some("A\nb\nC")
         );
+        // Changed on both sides the same, it merges.
+        assert_eq!(merge("a\nb", "a\nB", "a\nB").as_deref(), Some("a\nB"));
     }
 
     proptest::proptest! {
@@ -368,6 +376,16 @@ mod tests {
             proptest::prop_assert_eq!(merge(&base, &base, &other), Some(other.clone()));
             proptest::prop_assert_eq!(merge(&base, &other, &base), Some(other.clone()));
             proptest::prop_assert_eq!(merge(&base, &other, &other), Some(other));
+        }
+
+        #[test]
+        fn merging_is_the_same_whichever_side_is_ours(
+            base in proptest::collection::vec("[abc]?\n", 0..10),
+            ours in proptest::collection::vec("[abc]?\n", 0..10),
+            theirs in proptest::collection::vec("[abc]?\n", 0..10),
+        ) {
+            let (base, ours, theirs) = (base.concat(), ours.concat(), theirs.concat());
+            proptest::prop_assert_eq!(merge(&base, &ours, &theirs), merge(&base, &theirs, &ours));
         }
     }
 }

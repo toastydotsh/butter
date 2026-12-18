@@ -62,7 +62,7 @@ mod tests {
         assert_eq!(set(&mut repo, "main", commit).unwrap(), None);
         assert_eq!(resolve(&repo, "main").unwrap(), commit);
 
-        let described = describe(&mut repo, commit, "Main work".to_owned()).unwrap();
+        let described = describe(&mut repo, commit, "Main work".to_owned(), true).unwrap();
         assert_eq!(repo.view().bookmarks["main"], described);
 
         undo(&mut repo).unwrap();

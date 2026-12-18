@@ -16,9 +16,9 @@ use butter_store::{Commit, ObjectId};
 use crate::error::{Error, Result};
 use crate::repo::Repo;
 
-/// Every commit reachable from the view's heads and bookmarks, children
-/// before parents and newer commits first. The virtual root commit isn't
-/// included.
+/// Every commit reachable from the view's heads, bookmarks, and workspaces,
+/// children before parents and newer commits first. The virtual root commit
+/// isn't included.
 pub fn visible_commits(repo: &Repo) -> Result<Vec<(ObjectId, Commit)>> {
     let mut commits: HashMap<ObjectId, Commit> = HashMap::new();
     let view = repo.view();
@@ -26,6 +26,7 @@ pub fn visible_commits(repo: &Repo) -> Result<Vec<(ObjectId, Commit)>> {
         .heads
         .iter()
         .chain(view.bookmarks.values())
+        .chain(view.workspaces.values().map(|workspace| &workspace.commit))
         .copied()
         .collect();
     // A remote's bookmark that can't be read, such as one a host lied
