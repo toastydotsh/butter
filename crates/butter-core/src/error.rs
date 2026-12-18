@@ -93,6 +93,8 @@ pub enum Error {
     RemovedWhileRunning,
     #[error("`butter gc` ran while this command ran; run it again")]
     CollectedWhileRunning,
+    #[error("a `butter gc` stopped partway; run `butter gc` to finish it")]
+    CollectionUnfinished,
     #[error("`butter gc` keeps between 1 and {max} operations, not {0}", max = crate::gc::MAX_KEPT)]
     InvalidKeep(usize),
     #[error(

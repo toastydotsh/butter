@@ -226,6 +226,9 @@ impl Repo {
             }
         };
 
+        // Read before the log, so a collection after this point is noticed
+        // when this command records anything.
+        let gc_mark = crate::gc::read_mark(&repo_dir);
         let op_id = read_op_head(&repo_dir, &root)?;
         let store = Store::open(&repo_dir.join("store"));
         let operation: Operation = store.read(&op_id)?;
@@ -273,8 +276,6 @@ impl Repo {
         let main_root = repo_dir.parent().unwrap_or(&root).to_owned();
         let config = config::load(&main_root, global_config)?;
 
-        // Read once the workspace is ours, before anything is looked up.
-        let gc_mark = crate::gc::read_mark(&repo_dir);
         Ok(Some(Repo {
             root,
             workspace,
@@ -561,6 +562,12 @@ impl Repo {
         Ok(())
     }
 
+    /// Fails if a `butter gc` ran, or stopped partway, since this was
+    /// opened. Call it under the operation lock.
+    pub(crate) fn check_not_collected(&self) -> Result<()> {
+        crate::gc::check_unchanged(&self.repo_dir, self.gc_mark.as_deref())
+    }
+
     /// Notes the mark a collection this process ran left, so its own later
     /// operations aren't refused.
     pub(crate) fn set_gc_mark(&mut self, mark: Option<String>) {
@@ -602,7 +609,7 @@ impl Repo {
         // before taking the lock, so other workspaces don't wait on it.
         self.store.flush()?;
         let _lock = self.lock_operations()?;
-        crate::gc::check_unchanged(&self.repo_dir, self.gc_mark.as_deref())?;
+        self.check_not_collected()?;
         self.reload()?;
         crate::removal::check_reused(self, reused)?;
         let mut view = self.view.clone();

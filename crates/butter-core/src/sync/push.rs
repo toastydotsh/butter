@@ -84,7 +84,7 @@ pub(super) struct StateLock {
 /// The commits every remote's sync state still names: pushes owing reviews
 /// or timelines, and upload bookmarks left on a host. Garbage collection
 /// keeps them. Fails on a state it can't read, rather than miss one.
-pub(crate) fn referenced_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
+pub(crate) fn referenced_commits(repo: &Repo) -> Result<Vec<(ObjectId, PathBuf)>> {
     let dir = repo.repo_dir().join("sync");
     let context = || format!("reading {}", dir.display());
     let entries = match fs::read_dir(&dir) {
@@ -101,13 +101,15 @@ pub(crate) fn referenced_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
         let bytes = fs::read(&path).map_err(io_error(format!("reading {}", path.display())))?;
         let state: SyncState = serde_json::from_slice(&bytes)
             .map_err(|err| Error::Sync(format!("{} isn't valid: {err}", path.display())))?;
-        commits.extend(
-            state
-                .pending
-                .iter()
-                .chain(state.uploads.values())
-                .filter_map(|hex| ObjectId::from_hex(hex)),
-        );
+        for hex in state.pending.iter().chain(state.uploads.values()) {
+            let commit = ObjectId::from_hex(hex).ok_or_else(|| {
+                Error::Sync(format!(
+                    "{} names {hex:?}, which isn't a commit ID",
+                    path.display()
+                ))
+            })?;
+            commits.push((commit, path.clone()));
+        }
     }
     Ok(commits)
 }
@@ -158,6 +160,10 @@ fn update_state(
     url: &str,
     change: impl FnOnce(&mut SyncState),
 ) -> Result<()> {
+    // Under the operation lock, and only if no `butter gc` ran since this
+    // command started, since the commits it names must not be collected.
+    let _lock = repo.lock_operations()?;
+    repo.check_not_collected()?;
     let mut state = load_state(repo, remote, url)?;
     change(&mut state);
     save_state(repo, remote, &state)

@@ -15,7 +15,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use butter_store::durable::{random_name, write_atomic};
@@ -44,18 +43,50 @@ pub struct Collected {
     pub deleted_bytes: u64,
 }
 
-/// The oldest operation the log still holds, if garbage collection has
-/// forgotten older ones.
+/// The longest marker file read; real ones are under 100 bytes.
+const MAX_MARKER_LEN: u64 = 128;
+
+/// Reads a small marker file: a regular file, never through a symlink, of
+/// at most [`MAX_MARKER_LEN`] bytes.
+fn read_marker(path: &Path) -> Option<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_MARKER_LEN).read_to_string(&mut text).ok()?;
+    Some(text.trim().to_owned())
+}
+
+/// Where `butter gc` last cut the log, a hint: the log really ends there
+/// only if that operation's parent is gone, which [`ends_at`] checks.
 pub(crate) fn op_horizon(repo_dir: &Path) -> Option<ObjectId> {
-    let text = fs::read_to_string(repo_dir.join(HORIZON_FILE)).ok()?;
-    ObjectId::from_hex(text.trim())
+    ObjectId::from_hex(&read_marker(&repo_dir.join(HORIZON_FILE))?)
+}
+
+/// Whether the log ends at `id`, because `butter gc` forgot what came
+/// before it. A horizon left, or planted, where the parent is still stored
+/// doesn't end anything.
+pub(crate) fn ends_at(
+    repo: &Repo,
+    horizon: Option<ObjectId>,
+    id: &ObjectId,
+    operation: &Operation,
+) -> bool {
+    horizon == Some(*id)
+        && operation
+            .parents
+            .first()
+            .is_some_and(|parent| !repo.store().contains(parent))
 }
 
 /// The collection mark, which changes whenever collection runs.
 pub(crate) fn read_mark(repo_dir: &Path) -> Option<String> {
-    fs::read_to_string(repo_dir.join(MARK_FILE))
-        .ok()
-        .map(|text| text.trim().to_owned())
+    read_marker(&repo_dir.join(MARK_FILE))
 }
 
 fn write_mark(repo_dir: &Path, mark: &str) -> Result<()> {
@@ -64,18 +95,17 @@ fn write_mark(repo_dir: &Path, mark: &str) -> Result<()> {
         .map_err(io_error(format!("writing {}", path.display())))
 }
 
-/// Fails if collection ran since a command read `at_open`, or stopped
-/// partway, since then objects the command reused may be gone. Called
-/// under the operation lock, which collection holds while it runs, so a
-/// mark that still says it's sweeping was left by one that stopped: it's
-/// replaced, and only this command has to run again.
+/// Fails if collection ran since a command read `at_open`, since objects
+/// the command reused may be gone, or if one stopped partway, since then
+/// stored objects may have lost what they refer to until it's finished.
+/// Called under the operation lock, which collection holds while it runs.
 pub(crate) fn check_unchanged(repo_dir: &Path, at_open: Option<&str>) -> Result<()> {
     let now = read_mark(repo_dir);
-    if let Some(mark) = &now
-        && mark.starts_with(SWEEPING)
+    if now
+        .as_deref()
+        .is_some_and(|mark| mark.starts_with(SWEEPING))
     {
-        write_mark(repo_dir, &random_name())?;
-        return Err(Error::CollectedWhileRunning);
+        return Err(Error::CollectionUnfinished);
     }
     if now.as_deref() != at_open {
         return Err(Error::CollectedWhileRunning);
@@ -97,22 +127,20 @@ pub fn collect(repo: &mut Repo, keep: usize) -> Result<Collected> {
     let mut kept: Vec<(ObjectId, Operation)> = Vec::new();
     let mut id = repo.op_id();
     loop {
-        let operation: Operation = read(repo, &id)?;
+        let operation: Operation = read(repo, &id, "the operation log")?;
         let parent = operation.parents.first().copied();
-        let at_horizon = Some(id) == horizon;
+        let ends = ends_at(repo, horizon, &id, &operation);
         kept.push((id, operation));
         match parent {
-            Some(parent) if !at_horizon && kept.len() < keep => id = parent,
+            Some(parent) if !ends && kept.len() < keep => id = parent,
             _ => break,
         }
     }
     let (oldest, oldest_op) = kept.last().expect("the head is kept");
-    let forgets = Some(*oldest) != horizon && !oldest_op.parents.is_empty();
-    let new_horizon = if oldest_op.parents.is_empty() {
-        None
-    } else {
-        Some(*oldest)
-    };
+    // Forgetting means something older is still stored to delete.
+    let older = oldest_op.parents.first().copied();
+    let forgets = older.is_some_and(|older| repo.store().contains(&older));
+    let new_horizon = older.map(|_| *oldest);
 
     let live = live_objects(repo, &kept)?;
 
@@ -144,11 +172,13 @@ pub fn collect(repo: &mut Repo, keep: usize) -> Result<Collected> {
     Ok(collected)
 }
 
-fn read<T: butter_store::StoredObject>(repo: &Repo, id: &ObjectId) -> Result<T> {
+/// Reads an object `source` refers to, refusing to go on without it: what
+/// a missing object refers to can't be told, so collecting could lose it.
+fn read<T: butter_store::StoredObject>(repo: &Repo, id: &ObjectId, source: &str) -> Result<T> {
     repo.store().read(id).map_err(|err| match err {
         StoreError::NotFound(id) => Error::Damaged(format!(
-            "object {id} is missing, so collecting could lose what it refers to; \
-             run `butter verify`"
+            "object {id}, which {source} refers to, is missing, so collecting could lose \
+             what it refers to; run `butter verify`"
         )),
         err => err.into(),
     })
@@ -158,40 +188,58 @@ fn read<T: butter_store::StoredObject>(repo: &Repo, id: &ObjectId) -> Result<T> 
 /// the sync state refer to, directly or not.
 fn live_objects(repo: &Repo, kept: &[(ObjectId, Operation)]) -> Result<HashSet<ObjectId>> {
     let mut live = HashSet::new();
-    let mut commits = Vec::new();
-    let mut trees = Vec::new();
+    // Each with what refers to it, for an error that says where to look.
+    let mut commits: Vec<(ObjectId, String)> = Vec::new();
+    let mut trees: Vec<(ObjectId, String)> = Vec::new();
+    let mut queued = HashSet::new();
     for (id, operation) in kept {
         live.insert(*id);
         live.insert(operation.view);
-        let view: View = read(repo, &operation.view)?;
-        commits.extend(view_commits(&view));
+        let source = format!("operation {}", id.to_hex());
+        let view: View = read(repo, &operation.view, &source)?;
+        for commit in view_commits(&view) {
+            if queued.insert(commit) {
+                commits.push((commit, format!("the view of {source}")));
+            }
+        }
     }
-    for workspace_dir in workspace_dirs(repo) {
+    for workspace_dir in workspace_dirs(repo)? {
+        let source = workspace_dir.display().to_string();
         let (state_commits, state_trees) = crate::working_copy::referenced(&workspace_dir)?;
-        commits.extend(state_commits);
-        trees.extend(state_trees);
+        commits.extend(state_commits.into_iter().map(|id| (id, source.clone())));
+        trees.extend(state_trees.into_iter().map(|id| (id, source.clone())));
     }
-    trees.extend(crate::timeline::edit_trees(repo)?);
-    commits.extend(crate::sync::push::referenced_commits(repo)?);
+    for (tree, journal) in crate::timeline::edit_trees(repo)? {
+        trees.push((tree, journal.display().to_string()));
+    }
+    for (commit, state) in crate::sync::push::referenced_commits(repo)? {
+        commits.push((commit, state.display().to_string()));
+    }
 
-    while let Some(id) = commits.pop() {
+    while let Some((id, source)) = commits.pop() {
         if id == ObjectId::ROOT || !live.insert(id) {
             continue;
         }
-        let commit: Commit = read(repo, &id)?;
-        commits.extend(commit.parents);
-        trees.push(commit.tree);
+        let commit: Commit = read(repo, &id, &source)?;
+        let child = format!("commit {}", id.to_hex());
+        commits.extend(
+            commit
+                .parents
+                .into_iter()
+                .map(|parent| (parent, child.clone())),
+        );
+        trees.push((commit.tree, child));
     }
     let mut walked = HashSet::new();
-    while let Some(id) = trees.pop() {
+    while let Some((id, source)) = trees.pop() {
         if !walked.insert(id) {
             continue;
         }
         live.insert(id);
-        let tree: Tree = read(repo, &id)?;
+        let tree: Tree = read(repo, &id, &source)?;
         for entry in tree.entries() {
             if entry.kind == EntryKind::Tree {
-                trees.push(entry.id);
+                trees.push((entry.id, format!("tree {}", id.to_hex())));
             } else {
                 // File contents are never read: a removed one is fine.
                 live.insert(entry.id);
@@ -215,27 +263,31 @@ fn view_commits(view: &View) -> Vec<ObjectId> {
         .collect()
 }
 
-/// The `.butter` directory of every workspace the current view lists whose
-/// directory still exists.
-fn workspace_dirs(repo: &Repo) -> Vec<PathBuf> {
+/// The `.butter` directory of every workspace the current view lists.
+/// Fails if one can't be read: what its files refer to might be needed,
+/// and only its state says.
+fn workspace_dirs(repo: &Repo) -> Result<Vec<PathBuf>> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    repo.view()
-        .workspaces
-        .values()
-        .map(|workspace| {
-            if workspace.path.is_empty() {
-                repo.repo_dir().to_owned()
-            } else {
-                Path::new(OsStr::from_bytes(&workspace.path)).join(crate::repo::REPO_DIR)
-            }
-        })
-        .filter(|dir| match fs::symlink_metadata(dir) {
-            Ok(metadata) => metadata.is_dir(),
-            Err(err) => err.kind() != io::ErrorKind::NotFound,
-        })
-        .collect()
+    let mut dirs = Vec::new();
+    for (name, workspace) in &repo.view().workspaces {
+        let dir = if workspace.path.is_empty() {
+            repo.repo_dir().to_owned()
+        } else {
+            Path::new(OsStr::from_bytes(&workspace.path)).join(crate::repo::REPO_DIR)
+        };
+        let real = fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir());
+        if !real {
+            return Err(Error::Damaged(format!(
+                "workspace {name}'s {} can't be read, and collecting could lose what it \
+                 refers to; bring it back, or run `butter workspace forget {name}`",
+                dir.display()
+            )));
+        }
+        dirs.push(dir);
+    }
+    Ok(dirs)
 }
 
 #[cfg(test)]
@@ -297,20 +349,63 @@ mod tests {
     }
 
     #[test]
-    fn a_collection_that_stopped_partway_makes_one_command_run_again() {
+    fn nothing_is_recorded_until_a_collection_that_stopped_partway_finishes() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path(), None).unwrap();
         write_mark(repo.repo_dir(), "sweeping-abc").unwrap();
         drop(repo);
-        let mut opened = Repo::open(dir.path(), None, &mut || {}).unwrap();
-        let first = opened.transact("first", None, |_| Ok(()));
-        assert!(
-            matches!(first, Err(Error::CollectedWhileRunning)),
-            "{first:?}"
-        );
-        drop(opened);
+        for _ in 0..2 {
+            let mut opened = Repo::open(dir.path(), None, &mut || {}).unwrap();
+            let result = opened.transact("refused", None, |_| Ok(()));
+            assert!(
+                matches!(result, Err(Error::CollectionUnfinished)),
+                "{result:?}"
+            );
+        }
+        let mut collector = Repo::open_for_reading(dir.path(), None).unwrap();
+        collect(&mut collector, MAX_KEPT).unwrap();
         let mut again = Repo::open(dir.path(), None, &mut || {}).unwrap();
-        again.transact("second", None, |_| Ok(())).unwrap();
+        again.transact("recorded", None, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn a_horizon_where_history_still_is_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        for n in 1..=5 {
+            record(&mut repo, n);
+        }
+        // Planted at the newest operation, whose parent is still stored.
+        let path = repo.repo_dir().join(HORIZON_FILE);
+        fs::write(&path, format!("{}\n", repo.op_id().to_hex())).unwrap();
+        assert_eq!(crate::operation::log(&repo).unwrap().len(), 6);
+        let collected = collect(&mut repo, MAX_KEPT).unwrap();
+        assert_eq!(collected.kept_operations, 6);
+        assert_eq!(collected.deleted_objects, 0);
+    }
+
+    #[test]
+    fn a_missing_workspace_stops_a_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        let elsewhere = dir.path().join("gone");
+        repo.transact("add a workspace", None, |view| {
+            view.workspaces.insert(
+                "agent".to_owned(),
+                butter_store::Workspace {
+                    commit: ObjectId::ROOT,
+                    path: elsewhere.as_os_str().as_encoded_bytes().to_vec(),
+                    agent: None,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let result = collect(&mut repo, MAX_KEPT);
+        assert!(
+            matches!(&result, Err(Error::Damaged(why)) if why.contains("agent")),
+            "{result:?}"
+        );
     }
 
     #[test]

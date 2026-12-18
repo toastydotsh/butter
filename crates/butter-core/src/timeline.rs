@@ -696,7 +696,7 @@ pub fn events(repo: &Repo, change: &ChangeId) -> Result<Vec<Event>> {
 /// The trees the edit events in every timeline journal refer to, old and
 /// damaged copies included, so garbage collection keeps them. Fails if a
 /// journal has a damaged record, since what comes after it can't be read.
-pub(crate) fn edit_trees(repo: &Repo) -> Result<Vec<ObjectId>> {
+pub(crate) fn edit_trees(repo: &Repo) -> Result<Vec<(ObjectId, PathBuf)>> {
     let dir = repo.repo_dir().join(JOURNAL_DIR);
     let context = || format!("reading {}", dir.display());
     let entries = match fs::read_dir(&dir) {
@@ -709,7 +709,10 @@ pub(crate) fn edit_trees(repo: &Repo) -> Result<Vec<ObjectId>> {
         let path = entry.map_err(io_error(context()))?.path();
         let metadata = fs::symlink_metadata(&path).map_err(io_error(context()))?;
         if !metadata.is_file() {
-            continue;
+            return Err(Error::Damaged(format!(
+                "{} isn't a timeline journal, and what it holds can't be told; move it away",
+                path.display()
+            )));
         }
         let data = fs::read(&path).map_err(io_error(format!("reading {}", path.display())))?;
         let (events, _, tail) = parse(&data);
@@ -722,7 +725,7 @@ pub(crate) fn edit_trees(repo: &Repo) -> Result<Vec<ObjectId>> {
         }
         for event in events {
             if let EventKind::Edit { before, after } = event.kind {
-                trees.extend([before, after]);
+                trees.extend([(before, path.clone()), (after, path.clone())]);
             }
         }
     }

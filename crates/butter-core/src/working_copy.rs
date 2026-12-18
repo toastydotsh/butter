@@ -446,10 +446,14 @@ fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
     if events.is_empty() {
         return None;
     }
-    let recorded = repo
-        .working_copy_commit_id()
-        .and_then(|commit_id| repo.read_commit(&commit_id))
-        .and_then(|commit| timeline::record(repo, &commit.change_id, events));
+    // Edits name trees, so they're recorded under the operation lock, and
+    // only if no `butter gc` ran since this command started, which could
+    // have collected them.
+    let recorded = repo.lock_operations().and_then(|_lock| {
+        repo.check_not_collected()?;
+        let commit = repo.read_commit(&repo.working_copy_commit_id()?)?;
+        timeline::record(repo, &commit.change_id, events)
+    });
     recorded.err().map(|err| err.to_string())
 }
 

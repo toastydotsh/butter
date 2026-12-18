@@ -17,7 +17,10 @@ pub struct Args {
 }
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
-    let mut repo = ui::open_repo(global)?;
+    // No snapshot first: it would record an operation, which a collection
+    // that stopped partway refuses until this finishes it. Edits not yet
+    // recorded are files on disk, which collecting doesn't touch.
+    let mut repo = ui::open_repo_for_reading(global)?;
     let collected = collect(&mut repo, args.keep)?;
     let mib = collected.deleted_bytes as f64 / (1024.0 * 1024.0);
     println!(
@@ -26,9 +29,11 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     );
     if collected.forgot_history {
         println!(
-            "Kept the last {} operations; undo can't go back further.",
+            "Kept the last {} operations, and forgot older ones; undo can't go back further.",
             collected.kept_operations
         );
+    } else {
+        println!("Kept all {} operations.", collected.kept_operations);
     }
     Ok(())
 }

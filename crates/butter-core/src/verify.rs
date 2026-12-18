@@ -41,7 +41,7 @@ pub fn verify(repo: &Repo) -> Result<Report> {
             }
         };
         // `butter gc` forgot the operations before its horizon.
-        if Some(op_id) != horizon {
+        if !crate::gc::ends_at(repo, horizon, &op_id, &operation) {
             pending_ops.extend(operation.parents);
         }
         match store.read::<View>(&operation.view) {

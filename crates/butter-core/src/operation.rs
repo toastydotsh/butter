@@ -54,9 +54,10 @@ impl Iterator for Walk<'_> {
                 Err(error) => return Some(Err(error.into())),
             },
         };
-        self.next = match self.horizon {
-            Some(horizon) if horizon == id => None,
-            _ => operation.parents.first().map(|parent| (*parent, None)),
+        self.next = if crate::gc::ends_at(self.repo, self.horizon, &id, &operation) {
+            None
+        } else {
+            operation.parents.first().map(|parent| (*parent, None))
         };
         Some(Ok((id, operation)))
     }
@@ -68,7 +69,8 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     let (target_id, target) =
         undo_target(walk(repo), repo.workspace_name())?.ok_or(Error::NothingToUndo)?;
     // Its parent, and the view to go back to, were forgotten.
-    if Some(target_id) == crate::gc::op_horizon(repo.repo_dir()) {
+    let horizon = crate::gc::op_horizon(repo.repo_dir());
+    if crate::gc::ends_at(repo, horizon, &target_id, &target) {
         return Err(Error::NothingToUndo);
     }
     let parent_id = *target.parents.first().ok_or(Error::NothingToUndo)?;
@@ -98,7 +100,8 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
 pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
     let (undo_id, undo) =
         redo_target(walk(repo), repo.workspace_name())?.ok_or(Error::NothingToRedo)?;
-    if Some(undo_id) == crate::gc::op_horizon(repo.repo_dir()) {
+    let horizon = crate::gc::op_horizon(repo.repo_dir());
+    if crate::gc::ends_at(repo, horizon, &undo_id, &undo) {
         return Err(Error::NothingToRedo);
     }
     let parent_id = *undo.parents.first().ok_or(Error::NothingToRedo)?;
