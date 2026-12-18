@@ -216,7 +216,9 @@ fn a_clone_checks_out_the_hosts_default_bookmark() {
     let error = super::clone::finish(&mut repo, "origin", None, None).unwrap_err();
     assert!(error.to_string().contains("-b NAME"), "{error}");
 
-    let cloned = super::clone::finish(&mut repo, "origin", None, Some("main")).unwrap();
+    let cloned = super::clone::finish(&mut repo, "origin", None, Some("main"))
+        .unwrap()
+        .unwrap();
     assert_eq!(cloned.commit, main);
     assert_eq!(repo.view().bookmarks.get("main"), Some(&main));
     let working = repo
@@ -226,6 +228,22 @@ fn a_clone_checks_out_the_hosts_default_bookmark() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("README")).unwrap(),
         "hello"
+    );
+}
+
+#[test]
+fn cloning_a_repository_with_no_bookmarks_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let empty = PackWriter::new(Vec::new()).unwrap().finish().unwrap();
+    let script = Script::default()
+        .json(200, json!({"bookmarks": {}}))
+        .pack(empty);
+    let client = Client::new(&script, base());
+    fetch::fetch(&mut repo, "origin", &client).unwrap();
+    assert_eq!(
+        super::clone::finish(&mut repo, "origin", None, None).unwrap(),
+        None
     );
 }
 

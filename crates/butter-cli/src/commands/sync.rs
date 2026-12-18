@@ -144,7 +144,8 @@ pub fn clone(global: &ui::Global, args: CloneArgs) -> Result<()> {
         None => {
             let last = base.path.rsplit('/').find(|part| !part.is_empty());
             match last {
-                Some(last) if last != "." && last != ".." => last.into(),
+                // Not a hidden directory such as `.ssh` from a URL's say.
+                Some(last) if !last.starts_with('.') => last.into(),
                 _ => bail!("can't tell a directory name from the URL; give one"),
             }
         }
@@ -165,12 +166,19 @@ pub fn clone(global: &ui::Global, args: CloneArgs) -> Result<()> {
     match clone_into(&dir, &base, args.bookmark.as_deref()) {
         Ok(()) => Ok(()),
         Err(err) => {
-            // Nothing half-made is left behind: what was there was empty.
-            let _ = if created {
-                std::fs::remove_dir_all(&dir)
-            } else {
-                std::fs::remove_dir_all(dir.join(butter_core::repo::REPO_DIR))
-            };
+            // Nothing half-made is left behind. A directory that was there
+            // was empty, so it's emptied again.
+            if created {
+                let _ = std::fs::remove_dir_all(&dir);
+            } else if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let _ = match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+                        _ => std::fs::remove_file(&path),
+                    };
+                }
+            }
             Err(err)
         }
     }
@@ -181,12 +189,20 @@ fn clone_into(dir: &std::path::Path, base: &BaseUrl, bookmark: Option<&str>) -> 
     remote::add(&repo, "origin", &base.url)?;
     let https = https_for(&repo, "origin")?;
     let fetched = fetch_signing_in(&mut repo, "origin", &https)?;
-    let cloned = butter_core::sync::clone::finish(
+    let Some(cloned) = butter_core::sync::clone::finish(
         &mut repo,
         "origin",
         bookmark,
         fetched.default_bookmark.as_deref(),
-    )?;
+    )?
+    else {
+        println!(
+            "Cloned {} into {}; it has no bookmarks yet.",
+            ui::printable(&base.url),
+            dir.display()
+        );
+        return Ok(());
+    };
     println!(
         "Cloned {} into {}, on {}: {}",
         ui::printable(&base.url),

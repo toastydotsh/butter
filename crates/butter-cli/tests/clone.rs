@@ -24,6 +24,27 @@ fn new_on_another_commit_checks_out_its_files_and_keeps_the_work_left() {
 }
 
 #[test]
+fn new_on_another_commit_from_an_empty_working_copy_keeps_what_it_was_on() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "one\n");
+    repo.butter(&["describe", "-m", "A"]);
+    repo.butter(&["new"]);
+    repo.butter(&["new", "-r", "root", "-m", "elsewhere"]);
+    assert!(!repo.exists("a.txt"));
+    let log = repo.butter(&["log"]);
+    assert!(log.contains("│  A"), "{log}");
+    assert!(log.contains("elsewhere"), "{log}");
+}
+
+#[test]
+fn clone_refuses_a_hidden_directory_name_from_the_url() {
+    let repo = TestRepo::empty();
+    let error = repo.butter_fails(&["clone", "https://toasty.sh/essam/.ssh"]);
+    assert!(error.contains("give one"), "{error}");
+    assert!(!repo.root.join(".ssh").exists());
+}
+
+#[test]
 fn clone_refuses_a_directory_with_files_in_it() {
     let repo = TestRepo::empty();
     std::fs::create_dir_all(repo.root.join("project")).unwrap();

@@ -58,9 +58,21 @@ pub fn new_on(repo: &mut Repo, parent_id: ObjectId, description: String) -> Resu
     let workspace = repo.workspace_name().to_owned();
     let short: String = parent_id.to_hex().chars().take(8).collect();
     repo.transact(format!("new commit on {short}"), None, |view| {
+        // What the working copy leaves stays visible: the commit itself if
+        // it holds work, or else what it was built on. One with children
+        // is visible through them already.
+        let was_head = view.heads.contains(&old_id);
         move_workspace(view, &workspace, old_id, commit_id)?;
-        if !unused {
-            view.heads.insert(old_id);
+        if was_head {
+            if unused {
+                view.heads.extend(
+                    old.parents
+                        .iter()
+                        .filter(|parent| **parent != ObjectId::ROOT),
+                );
+            } else {
+                view.heads.insert(old_id);
+            }
         }
         view.heads.remove(&parent_id);
         Ok(())

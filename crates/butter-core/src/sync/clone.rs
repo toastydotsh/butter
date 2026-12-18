@@ -18,18 +18,27 @@ pub struct Cloned {
 
 /// Sets a local bookmark to `remote`'s bookmark `chosen`, or if that's
 /// `None`, to the one the host names as its default, and starts the working
-/// copy on top of it.
+/// copy on top of it. Returns `None` for a repository with no bookmarks yet,
+/// which is left as it is.
 pub fn finish(
     repo: &mut Repo,
     remote: &str,
     chosen: Option<&str>,
     host_default: Option<&str>,
-) -> Result<Cloned> {
-    let name = chosen.or(host_default).ok_or_else(|| {
-        Error::Sync(format!(
+) -> Result<Option<Cloned>> {
+    let has_bookmarks = repo
+        .view()
+        .remote_bookmarks
+        .get(remote)
+        .is_some_and(|marks| !marks.is_empty());
+    let Some(name) = chosen.or(host_default) else {
+        if !has_bookmarks {
+            return Ok(None);
+        }
+        return Err(Error::Sync(format!(
             "{remote} doesn't name a default bookmark; choose one with `-b NAME`"
-        ))
-    })?;
+        )));
+    };
     let commit = repo
         .view()
         .remote_bookmarks
@@ -39,8 +48,8 @@ pub fn finish(
         .ok_or_else(|| Error::Sync(format!("{remote} has no bookmark named {name:?}")))?;
     bookmark::set(repo, name, commit)?;
     new_on(repo, commit, String::new())?;
-    Ok(Cloned {
+    Ok(Some(Cloned {
         bookmark: name.to_owned(),
         commit,
-    })
+    }))
 }
