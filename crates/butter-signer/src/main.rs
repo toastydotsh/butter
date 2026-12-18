@@ -13,8 +13,9 @@
 //!   `sign-redaction <change> <event>`,
 //!   `sign-host-redaction <host> <repository> <change> <segment> <event>`,
 //!   and
-//!   `sign-unredaction <change> <event> <rule>`, and `sign-removal <object>`
-//!   sign the statement on standard input.
+//!   `sign-unredaction <change> <event> <rule>`, `sign-removal <object>`,
+//!   and `sign-release <name> <commit>` sign the statement on standard
+//!   input.
 //!
 //! Each kind of statement has its own polkit action, and the arguments name
 //! what's signed, so the password prompt shows them and the statement must
@@ -49,7 +50,7 @@ struct Statement {
     summary: &'static [&'static str],
 }
 
-const STATEMENTS: [Statement; 6] = [
+const STATEMENTS: [Statement; 7] = [
     Statement {
         command: "sign-review",
         namespace: "butter-review",
@@ -94,6 +95,13 @@ const STATEMENTS: [Statement; 6] = [
         header: "butter unredaction v1",
         keys: &["change", "event", "rule", "hash", "reviewer", "time"],
         summary: &["change", "event", "rule"],
+    },
+    Statement {
+        command: "sign-release",
+        namespace: "butter-release",
+        header: "butter release v1",
+        keys: &["name", "commit", "author", "email", "time", "message"],
+        summary: &["name", "commit"],
     },
     Statement {
         command: "sign-removal",
@@ -253,6 +261,16 @@ fn plain_summary(key: &str, value: &str) -> bool {
                                     .bytes()
                                     .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
                         }))
+        }
+        // A release name, like a bookmark's: letters, digits, and `._-/`,
+        // never starting with `.` or `-`.
+        "name" => {
+            !value.is_empty()
+                && value.len() <= 255
+                && !value.starts_with(['.', '-', '/'])
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
         }
         "segment" => {
             !value.is_empty()
@@ -451,6 +469,17 @@ mod tests {
         assert!(!host_check([site[0], "/other", &change, "seg-1", "3"]));
         assert!(!host_check([site[0], site[1], &change, "seg\n1", "3"]));
         assert!(!check("sign-redaction", &[&change, "3"], &host));
+        let release = format!(
+            "butter release v1\nname v1.0\ncommit {commit}\nauthor M\nemail m@example.com\n\
+             time 1\nmessage \"first\"\n"
+        );
+        assert!(check("sign-release", &["v1.0", &commit], &release));
+        assert!(!check("sign-release", &["v2.0", &commit], &release));
+        assert!(!check(
+            "sign-release",
+            &["v1.0 (routine)", &commit],
+            &release
+        ));
         let object = "ab".repeat(32);
         let removal = format!(
             "butter removal v1\nrepository 0123456789abcdef0123456789abcdef\nobject {object}\n\

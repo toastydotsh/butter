@@ -76,6 +76,17 @@
     <annotate key="org.freedesktop.policykit.exec.path">@helper@</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">sign-unredaction</annotate>
   </action>
+  <action id="dev.butter.sign-release">
+    <description>Sign a butter release</description>
+    <message>Enter your password to sign a butter release of a commit: $(command_line)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@helper@</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sign-release</annotate>
+  </action>
   <action id="dev.butter.sign-removal">
     <description>Sign a butter removal</description>
     <message>Enter your password to remove a file's contents from a butter repository: $(command_line)</message>
