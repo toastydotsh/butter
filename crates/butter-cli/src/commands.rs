@@ -12,6 +12,7 @@ pub mod op;
 pub mod peek;
 pub mod redact;
 pub mod redo;
+pub mod release;
 pub mod review;
 pub mod shell;
 pub mod status;

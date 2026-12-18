@@ -45,13 +45,19 @@ pub struct FetchArgs {
     remote: String,
 }
 
-/// Push bookmarks, with their commits, reviews, and redacted timelines.
+/// Push bookmarks, with their commits, reviews, and redacted timelines,
+/// and releases.
 #[derive(clap::Args)]
 pub struct PushArgs {
     /// A bookmark to push. Pushing a bookmark you deleted deletes it on the
     /// remote.
-    #[arg(short, long = "bookmark", required = true)]
+    #[arg(short, long = "bookmark", required_unless_present = "releases")]
     bookmarks: Vec<String>,
+
+    /// A release to push, after the bookmarks. Its commit must be on the
+    /// remote by then. A host never lets a pushed release change.
+    #[arg(long = "release")]
+    releases: Vec<String>,
 
     /// The remote to push to.
     #[arg(long, default_value = "origin")]
@@ -112,14 +118,34 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
 /// Fetches from `remote`, signing in only if the host asks: public
 /// repositories need no sign-in, and others answer 401.
 fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetch::Fetched> {
-    let client = connect(repo, remote, https, false)?;
-    Ok(match fetch::fetch(repo, remote, &client) {
+    let mut client = connect(repo, remote, https, false)?;
+    let fetched = match fetch::fetch(repo, remote, &client) {
         Err(butter_core::Error::Host { status: 401, .. }) => {
-            let client = connect(repo, remote, https, true)?;
+            client = connect(repo, remote, https, true)?;
             fetch::fetch(repo, remote, &client)?
         }
         other => other?,
-    })
+    };
+    if let Some(releases) = butter_core::sync::releases::fetch(repo, remote, &client)? {
+        for name in &releases.added {
+            println!("Release {}: new", ui::printable(name));
+        }
+        for name in &releases.differing {
+            eprintln!(
+                "warning: release {} on {} isn't the one here; kept this one",
+                ui::printable(name),
+                ui::printable(remote)
+            );
+        }
+        if releases.invalid > 0 {
+            eprintln!(
+                "warning: {} sent {} release records that aren't valid; ignored them",
+                ui::printable(remote),
+                releases.invalid
+            );
+        }
+    }
+    Ok(fetched)
 }
 
 /// Copy a repository from a host into a new directory, and check out its
@@ -244,11 +270,23 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     let mut repo = ui::open_repo_to_read(global)?;
     let https = https_for(&repo, &args.remote)?;
     let client = connect(&repo, &args.remote, &https, true)?;
+    if !args.bookmarks.is_empty() {
+        push_bookmarks(&mut repo, &client, &args)?;
+    }
+    if !args.releases.is_empty() {
+        butter_core::sync::releases::push(&repo, &args.remote, &client, &args.releases)?;
+        for name in &args.releases {
+            println!("Pushed release {}.", ui::printable(name));
+        }
+    }
+    Ok(())
+}
+
+fn push_bookmarks(repo: &mut Repo, client: &Client, args: &PushArgs) -> Result<()> {
     // The client signs in again by itself if the session expires.
-    let attempt = push::push(&mut repo, &args.remote, &client, &args.bookmarks);
+    let attempt = push::push(repo, &args.remote, client, &args.bookmarks);
     if attempt.is_err() {
-        let left =
-            push::leftover_uploads(&repo, &args.remote, &client.base.url).unwrap_or_default();
+        let left = push::leftover_uploads(repo, &args.remote, &client.base.url).unwrap_or_default();
         if !left.is_empty() {
             eprintln!(
                 "warning: {} temporary bookmarks on {} hold commits this push sent; your next \
@@ -269,7 +307,7 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     };
     for (name, _, new) in &pushed.updates {
         match new {
-            Some(new) => println!("{}: {}", ui::printable(name), ui::commit_line(&repo, new)?),
+            Some(new) => println!("{}: {}", ui::printable(name), ui::commit_line(repo, new)?),
             None => println!("{}: deleted", ui::printable(name)),
         }
     }

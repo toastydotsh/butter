@@ -174,6 +174,7 @@ impl Signer {
                     "butter-redact" => "sign-redaction",
                     "butter-unredact" => "sign-unredaction",
                     "butter-remove" => "sign-removal",
+                    "butter-release" => "sign-release",
                     other => bail!("the system signer doesn't sign {other:?} statements"),
                 };
                 let mut args = vec![command];
