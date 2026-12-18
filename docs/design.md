@@ -92,8 +92,11 @@ name that exists is refused, and a host never lets a pushed release change;
 `butter release delete` only deletes it here. `butter fetch` records the
 host's releases, keeping a different local release of the same name, and
 `butter push --release v1.0` sends one once its commit is on the host.
-Garbage collection keeps every release's commit. Releases convert to
-annotated Git tags.
+A release names its commit only by name, so names that read as commit
+or change IDs are refused. Fetching adds a signature a trusted reviewer
+made since to a release here that was unsigned, and says when the host's
+copy is signed and the one here isn't. Garbage collection keeps every
+release's commit.
 
 ### Ignored files
 
@@ -720,6 +723,11 @@ descendants, which nothing depends on, since sync uses bookmarks.
   `butter hook`, and an edit an agent makes through a shell command between
   hooks can be credited to the person. Review must never treat a person in a
   timeline as proof that the person acted.
+- A release signature binds the record, not the repository or when it was
+  signed, so a signed release verifies in any copy that has its commit, and
+  one a reviewer deleted and signed again leaves two valid records. Locally,
+  anything that can write `.butter` can delete a release and make another
+  of that name; only a host keeps releases from changing.
 - `butter remove-file` deletes a file's contents but not its name, which
   stays in the timeline's trees. Contents a pushed or otherwise visible
   commit holds can't be removed, here or on a host; that needs rewriting

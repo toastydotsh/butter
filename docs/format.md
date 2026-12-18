@@ -281,11 +281,18 @@ time <milliseconds since the Unix epoch>
 message <the message as a JSON string>
 ```
 
-A release's name follows the rules for bookmark names, and doesn't start
-with `butter-upload/`. The message is at most 16 KiB, written as JSON
-writes a string, with every character other than `"`, `\`, and control
-characters as it is, so a record has one form. Names and emails can't hold
-line breaks. A signature counts only if it's a trusted reviewer's.
+A release's name follows the rules for bookmark names, doesn't start with
+`butter-upload/`, and isn't all hexadecimal digits or all letters from `k`
+to `z`, so it never reads as a commit or change ID. The commit isn't the
+root commit, and the time is in its shortest decimal form. The message is
+at most 16 KiB, written as JSON writes a string, with `\"`, `\\`, `\b`,
+`\t`, `\n`, `\f`, `\r`, and `\u00xx` in lowercase hex for other characters
+below 0x20, and every other character, `/`, `<`, `>`, `&`, and U+2028
+included, as it is, so a record has one form; `spec/vectors/releases.json`
+has examples. The record is at most 32 KiB and the file at most 64 KiB.
+Names and emails can't hold line breaks. A signature counts only if it's a
+trusted reviewer's. A signature binds the record, not the repository or
+when it was made: a record signed once verifies anywhere its commit is.
 
 ## Review attestations
 

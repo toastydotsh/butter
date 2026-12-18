@@ -1,0 +1,49 @@
+{
+  "description": "Release records a host must accept as valid, and variations it must refuse. A record has one form: the message is written as JSON writes a string with `\\\"`, `\\\\`, `\\b`, `\\t`, `\\n`, `\\f`, `\\r`, and `\\u00xx` in lowercase hex for other characters below 0x20, and every other character, `/`, `<`, `>`, `&`, and U+2028 included, as it is.",
+  "invalid": [
+    {
+      "record": "butter release v1\nname 2026\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"\n",
+      "why": "an ID-shaped name"
+    },
+    {
+      "record": "butter release v1\nname zzz\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"\n",
+      "why": "a change-ID-shaped name"
+    },
+    {
+      "record": "butter release v1\nname butter-upload/x\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"\n",
+      "why": "a reserved name"
+    },
+    {
+      "record": "butter release v1\nname v1.0\ncommit 3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F3F\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"\n",
+      "why": "an uppercase commit"
+    },
+    {
+      "record": "butter release v1\nname v1.0\ncommit 0000000000000000000000000000000000000000000000000000000000000000\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"\n",
+      "why": "the root commit"
+    },
+    {
+      "record": "butter release v1\nname v1.0\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 01800000000000\nmessage \"The first release.\"\n",
+      "why": "a time with a leading zero"
+    },
+    {
+      "record": "butter release v1\nname v1.0\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"\\u0054he first release.\"\n",
+      "why": "another escape for a letter"
+    },
+    {
+      "record": "butter release v1\nname releases/2026-12\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"Quotes \\\", backslashes \\\\, a tab\\t, a newline\\n, \\u0001, and <&> \\/   é stay as they are.\"\n",
+      "why": "an escaped slash"
+    },
+    {
+      "record": "butter release v1\nname v1.0\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"\nextra\n",
+      "why": "a line after the message"
+    },
+    {
+      "record": "butter release v1\nname v1.0\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"",
+      "why": "no final newline"
+    }
+  ],
+  "valid": [
+    "butter release v1\nname v1.0\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"The first release.\"\n",
+    "butter release v1\nname releases/2026-12\ncommit 3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f\nauthor Mohammad\nemail mohammad@example.com\ntime 1800000000000\nmessage \"Quotes \\\", backslashes \\\\, a tab\\t, a newline\\n, \\u0001, and <&> /   é stay as they are.\"\n"
+  ]
+}
