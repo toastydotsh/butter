@@ -13,6 +13,7 @@ use crate::repo::{
     DEFAULT_WORKSPACE, Repo, create_workspace_dir, directory_claims_workspace, lock_file,
     make_private, workspace_root,
 };
+use crate::rewrite::is_unused;
 use crate::working_copy;
 
 /// The name prefix of a workspace directory being deleted. Workspace names
@@ -204,13 +205,6 @@ fn holds_only_butter(dir: &Path) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// Whether a commit has no description and no changes from its only parent.
-fn is_unused(repo: &Repo, commit: &Commit) -> Result<bool> {
-    Ok(commit.description.is_empty()
-        && commit.parents.len() == 1
-        && repo.read_commit(&commit.parents[0])?.tree == commit.tree)
 }
 
 /// Removes a directory that a killed `add` left behind: one the view doesn't

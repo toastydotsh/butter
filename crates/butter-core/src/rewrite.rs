@@ -32,6 +32,50 @@ pub fn new_commit(repo: &mut Repo, description: String) -> Result<ObjectId> {
     Ok(commit_id)
 }
 
+/// Starts a new, empty commit on top of `parent_id` and checks it out. The
+/// working-copy commit it leaves stays visible, unless it has no changes
+/// and no description, like one `new_commit` just made.
+pub fn new_on(repo: &mut Repo, parent_id: ObjectId, description: String) -> Result<ObjectId> {
+    let old_id = repo.working_copy_commit_id()?;
+    let old = repo.read_commit(&old_id)?;
+    let unused = is_unused(repo, &old)?;
+    let parent_tree = if parent_id == ObjectId::ROOT {
+        crate::repo::empty_tree_id()
+    } else {
+        repo.read_commit(&parent_id)?.tree
+    };
+    let signature = repo.signature();
+    let commit = Commit {
+        tree: parent_tree,
+        parents: vec![parent_id],
+        change_id: ChangeId::random(),
+        author: signature.clone(),
+        committer: signature,
+        description,
+    };
+    let commit_id = repo.store().write(&commit)?;
+
+    let workspace = repo.workspace_name().to_owned();
+    let short: String = parent_id.to_hex().chars().take(8).collect();
+    repo.transact(format!("new commit on {short}"), None, |view| {
+        move_workspace(view, &workspace, old_id, commit_id)?;
+        if !unused {
+            view.heads.insert(old_id);
+        }
+        view.heads.remove(&parent_id);
+        Ok(())
+    })?;
+    working_copy::update_files(repo)?;
+    Ok(commit_id)
+}
+
+/// Whether a commit has no description and no changes from its only parent.
+pub(crate) fn is_unused(repo: &Repo, commit: &Commit) -> Result<bool> {
+    Ok(commit.description.is_empty()
+        && commit.parents.len() == 1
+        && repo.read_commit(&commit.parents[0])?.tree == commit.tree)
+}
+
 /// Changes a commit's description. Descendants are rewritten onto the new
 /// version with their trees unchanged, except those other workspaces are
 /// built on: they stay on the old version until their workspace moves them.
