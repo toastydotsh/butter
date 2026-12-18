@@ -49,7 +49,8 @@ fn commands_waiting_on_a_host_let_others_use_the_workspace() {
     let url = format!("http://127.0.0.1:{}/r", host.local_addr().unwrap().port());
     repo.butter(&["remote", "add", "origin", &url]);
     repo.butter(&["bookmark", "set", "main"]);
-    // Signing in reads this before asking the host for a challenge.
+    // Signing in picks this key before asking the host for a challenge; the
+    // host never answers, so it's never signed with.
     let ssh = repo.home.join(".ssh");
     std::fs::create_dir_all(&ssh).unwrap();
     std::fs::write(
@@ -57,6 +58,7 @@ fn commands_waiting_on_a_host_let_others_use_the_workspace() {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtkHRpKJjvL9GaoIgN86V9wP3Q6YyoD8y6R1z3wF0wK\n",
     )
     .unwrap();
+    std::fs::write(ssh.join("id_ed25519"), "a stand-in private key\n").unwrap();
 
     let commands: [&[&str]; 3] = [
         &["fetch"],

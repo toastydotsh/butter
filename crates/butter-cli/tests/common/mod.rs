@@ -73,7 +73,9 @@ impl TestRepo {
             .args(args)
             .current_dir(&self.root)
             .env("XDG_CONFIG_HOME", &self.config_home)
-            .env("HOME", &self.home);
+            .env("HOME", &self.home)
+            // Never the developer's own SSH agent.
+            .env("SSH_AUTH_SOCK", self.home.join("no-agent.sock"));
         command
     }
 
