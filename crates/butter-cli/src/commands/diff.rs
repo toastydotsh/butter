@@ -58,6 +58,16 @@ pub fn write_changes(
 }
 
 fn write_file_diff(out: &mut impl Write, repo: &Repo, change: &Change, path: &str) -> Result<()> {
+    writeln!(out, "diff {path}")?;
+    // Large files' contents aren't compared, and may not be here at all.
+    let large = |entry: &Option<FileEntry>| entry.is_some_and(|entry| entry.kind.is_large());
+    if large(&change.before) || large(&change.after) {
+        write_kind_change(out, change)?;
+        if change.before.map(|entry| entry.id) != change.after.map(|entry| entry.id) {
+            writeln!(out, "Large file {path} differs")?;
+        }
+        return Ok(());
+    }
     let read = |entry: &Option<FileEntry>| -> Result<Vec<u8>> {
         match entry {
             Some(entry) => Ok(repo.read_blob(&entry.id)?),
@@ -66,20 +76,7 @@ fn write_file_diff(out: &mut impl Write, repo: &Repo, change: &Change, path: &st
     };
     let before = read(&change.before)?;
     let after = read(&change.after)?;
-
-    writeln!(out, "diff {path}")?;
-    let kinds = (
-        change.before.map(|entry| entry.kind),
-        change.after.map(|entry| entry.kind),
-    );
-    match kinds {
-        (None, Some(kind)) => writeln!(out, "new {}", kind_name(kind))?,
-        (Some(kind), None) => writeln!(out, "deleted {}", kind_name(kind))?,
-        (Some(old), Some(new)) if old != new => {
-            writeln!(out, "changed from {} to {}", kind_name(old), kind_name(new))?;
-        }
-        _ => {}
-    }
+    write_kind_change(out, change)?;
     if before == after {
         return Ok(());
     }
@@ -109,11 +106,30 @@ fn write_file_diff(out: &mut impl Write, repo: &Repo, change: &Change, path: &st
     Ok(())
 }
 
+/// Says when a file is new, deleted, or of another kind now.
+fn write_kind_change(out: &mut impl Write, change: &Change) -> Result<()> {
+    let kinds = (
+        change.before.map(|entry| entry.kind),
+        change.after.map(|entry| entry.kind),
+    );
+    match kinds {
+        (None, Some(kind)) => writeln!(out, "new {}", kind_name(kind))?,
+        (Some(kind), None) => writeln!(out, "deleted {}", kind_name(kind))?,
+        (Some(old), Some(new)) if old != new => {
+            writeln!(out, "changed from {} to {}", kind_name(old), kind_name(new))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn kind_name(kind: EntryKind) -> &'static str {
     match kind {
         EntryKind::File => "file",
         EntryKind::Executable => "executable file",
         EntryKind::Symlink => "symlink",
         EntryKind::Tree => "directory",
+        EntryKind::LargeFile => "large file",
+        EntryKind::LargeExecutable => "large executable file",
     }
 }

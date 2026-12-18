@@ -166,8 +166,10 @@ fn entry(repo: &Repo, name: &str, stale: bool) -> Result<WorkspaceEntry> {
 
     let mut files = Vec::new();
     for change in diff_trees(repo.store(), &parent_tree, &commit.tree)? {
+        // Large files' lines aren't indexed.
         let read = |entry: Option<butter_core::tree::FileEntry>| -> Result<Vec<u8>> {
             match entry {
+                Some(entry) if entry.kind.is_large() => Ok(Vec::new()),
                 Some(entry) => Ok(repo.read_blob(&entry.id)?),
                 None => Ok(Vec::new()),
             }

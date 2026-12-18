@@ -115,6 +115,20 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
     Ok(())
 }
 
+/// A client for reading from `remote`, signed in if the repository isn't
+/// public.
+pub(crate) fn connect_for_reading<'a>(
+    repo: &Repo,
+    remote: &str,
+    https: &'a Https,
+) -> Result<Client<'a>> {
+    let client = connect(repo, remote, https, false)?;
+    match client.bookmarks() {
+        Err(butter_core::Error::Host { status: 401, .. }) => connect(repo, remote, https, true),
+        _ => Ok(client),
+    }
+}
+
 /// Fetches from `remote`, signing in only if the host asks: public
 /// repositories need no sign-in, and others answer 401.
 fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetch::Fetched> {
@@ -237,11 +251,26 @@ fn clone_into(dir: &std::path::Path, base: &BaseUrl, bookmark: Option<&str>) -> 
     remote::add(&repo, "origin", &base.url)?;
     let https = https_for(&repo, "origin")?;
     let fetched = fetch_signing_in(&mut repo, "origin", &https)?;
+    let mut get_large = |repo: &Repo, commit: &butter_store::ObjectId| {
+        let tree = repo.read_commit(commit)?.tree;
+        let missing: Vec<_> = butter_core::large::in_tree(repo, &tree, true)?
+            .into_iter()
+            .map(|file| file.id)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let client = connect_for_reading(repo, "origin", &https)
+            .map_err(|err| butter_core::Error::Sync(err.to_string()))?;
+        butter_core::sync::large::download(repo, &client, &missing)?;
+        Ok(())
+    };
     let Some(cloned) = butter_core::sync::clone::finish(
         &mut repo,
         "origin",
         bookmark,
         fetched.default_bookmark.as_deref(),
+        &mut get_large,
     )?
     else {
         println!(

@@ -5,6 +5,7 @@ pub mod diff;
 pub mod gc;
 pub mod hook;
 pub mod init;
+pub mod large;
 pub mod log;
 pub mod new;
 pub mod note;
