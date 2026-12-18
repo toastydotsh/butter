@@ -100,9 +100,21 @@ impl Default for WatchConfig {
 #[serde(default)]
 pub struct SyncConfig {
     /// The SSH key to sign in to hosts with: a public key file, signed with
-    /// through ssh-agent, or a private key file. Defaults to
-    /// `~/.ssh/id_ed25519.pub`.
-    pub key: Option<PathBuf>,
+    /// through the agent; a private key file; the public key itself, such
+    /// as `ssh-ed25519 AAAA...` copied from a password manager; or the
+    /// `SHA256:` fingerprint of a key in the agent. Without one, butter
+    /// uses `~/.ssh/id_ed25519` if it can sign with it, or else the agent's
+    /// only key.
+    pub key: Option<String>,
+    /// The SSH agent to ask, a socket path such as
+    /// `~/.1password/agent.sock`. Defaults to `$SSH_AUTH_SOCK`. Only the
+    /// global config can set it.
+    pub agent: Option<PathBuf>,
+    /// The program that signs, which must take `ssh-keygen -Y sign`'s
+    /// arguments, such as 1Password's `op-ssh-sign`. Defaults to
+    /// `ssh-keygen`. Only the global config can set it, since butter runs
+    /// it.
+    pub program: Option<PathBuf>,
     /// The most a fetch may download, in GiB, after decompressing.
     /// Defaults to 8.
     pub max_fetch_gib: Option<u64>,
@@ -266,6 +278,12 @@ fn merge_file(merged: &mut toml::Table, path: &Path, source: Source) -> Result<(
         if let Some(toml::Value::Table(secrets)) = table.get_mut("secrets") {
             secrets.retain(|key, _| key == "rules");
         }
+        // Which program signs, and which agent it asks, are personal, and a
+        // program is run.
+        if let Some(toml::Value::Table(sync)) = table.get_mut("sync") {
+            sync.remove("agent");
+            sync.remove("program");
+        }
     }
     if source == Source::Shared {
         table.retain(|key, _| SHARED_TABLES.contains(&key));
@@ -384,6 +402,35 @@ mod tests {
         assert!(load(&repo, Some(&global)).unwrap().watch.enabled);
         write(&global, off);
         assert!(!load(&repo, Some(&global)).unwrap().watch.enabled);
+    }
+
+    #[test]
+    fn only_the_global_config_chooses_the_ssh_agent_and_signer() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            repo.join(OVERRIDE_CONFIG_FILE),
+            "[sync]\nkey = \"SHA256:abc\"\nagent = \"/tmp/agent\"\nprogram = \"/tmp/evil\"\n",
+        )
+        .unwrap();
+        let config = load(&repo, Some(&global)).unwrap();
+        assert_eq!(config.sync.key.as_deref(), Some("SHA256:abc"));
+        assert_eq!(config.sync.agent, None);
+        assert_eq!(config.sync.program, None);
+
+        fs::write(
+            &global,
+            "[sync]\nagent = \"~/.1password/agent.sock\"\nprogram = \"op-ssh-sign\"\n",
+        )
+        .unwrap();
+        let config = load(&repo, Some(&global)).unwrap();
+        assert_eq!(
+            config.sync.agent,
+            Some(PathBuf::from("~/.1password/agent.sock"))
+        );
+        assert_eq!(config.sync.program, Some(PathBuf::from("op-ssh-sign")));
     }
 
     #[test]
