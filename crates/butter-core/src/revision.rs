@@ -124,6 +124,11 @@ fn resolve_base(repo: &Repo, base: &str, revision: &str) -> Result<ObjectId> {
     {
         return Ok(*target);
     }
+    if crate::release::is_valid_release_name(base)
+        && let Some(recorded) = crate::release::get(repo, base)?
+    {
+        return Ok(recorded.release.commit);
+    }
 
     let is_change_id = base.chars().all(|c| ('k'..='z').contains(&c));
     let is_commit_id = base.chars().all(|c| c.is_ascii_hexdigit());

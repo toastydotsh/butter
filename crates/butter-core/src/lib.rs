@@ -7,6 +7,7 @@ pub mod error;
 pub mod gc;
 pub mod operation;
 pub mod redaction;
+pub mod release;
 pub mod removal;
 pub mod repo;
 pub mod review;

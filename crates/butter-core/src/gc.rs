@@ -225,6 +225,9 @@ fn live_objects(repo: &Repo, kept: &[(ObjectId, Operation)]) -> Result<HashSet<O
     for (commit, state) in crate::sync::push::referenced_commits(repo)? {
         commits.push((commit, state.display().to_string()));
     }
+    for commit in crate::release::commits(repo)? {
+        commits.push((commit, "a release".to_owned()));
+    }
 
     while let Some((id, source)) = commits.pop() {
         if id == ObjectId::ROOT || !live.insert(id) {
