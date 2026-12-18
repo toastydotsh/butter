@@ -4,33 +4,26 @@
 //! The key comes from the remote's settings or `[sync] key`: a key file, the
 //! public key itself, or the fingerprint of a key in the agent. Without
 //! one, butter takes `~/.ssh/id_ed25519` if the agent holds it, else the
-//! agent's only key, else the `~/.ssh/id_ed25519` file. A key in the agent
-//! is signed with through it, as password managers such as 1Password keep
-//! keys there and never in files.
+//! agent's only key, else, with no agent keys, the `~/.ssh/id_ed25519`
+//! file. A key in the agent is signed with through it, as password managers
+//! such as 1Password keep keys there and never in files.
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use butter_core::Repo;
+use ssh_key::{HashAlg, PublicKey};
 
-/// The key types `ssh-keygen` can sign with, as a public key line starts.
-const KEY_TYPES: [&str; 6] = [
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-",
-    "sk-ssh-ed25519",
-    "sk-ecdsa-sha2-",
-    "ssh-dss",
-];
+use crate::ui::printable;
 
 /// What signs a sign-in statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Key {
-    /// A key the agent holds, by its public key line.
-    InAgent(String),
+    /// A key the agent holds.
+    InAgent,
     /// A private key file, which may ask for its passphrase.
     File(PathBuf),
 }
@@ -38,30 +31,52 @@ enum Key {
 /// The key to sign in with, and how to sign with it.
 #[derive(Debug, Clone)]
 pub struct Signer {
-    /// The public key, as an `authorized_keys` line.
-    public: String,
+    public: PublicKey,
     key: Key,
-    /// The agent's socket, if not `$SSH_AUTH_SOCK`.
-    agent: Option<PathBuf>,
+    lookup: Lookup,
     /// The program that signs, taking `ssh-keygen -Y sign`'s arguments.
     program: PathBuf,
+}
+
+/// Where keys are looked for.
+#[derive(Debug, Clone)]
+struct Lookup {
+    /// The agent's socket, if not `$SSH_AUTH_SOCK`.
+    agent: Option<PathBuf>,
     /// The program that lists the agent's keys.
     ssh_add: PathBuf,
     /// Where `~` and `~/.ssh/id_ed25519` are.
     home: PathBuf,
 }
 
-/// A public key line's type and key, without its comment, for comparing.
-fn key_part(line: &str) -> String {
-    line.split_whitespace()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ")
+/// A public key from one line of text, as in a `.pub` file or
+/// `authorized_keys`.
+fn parse(text: &str) -> Option<PublicKey> {
+    let text = text.trim();
+    if text.lines().count() != 1 {
+        return None;
+    }
+    PublicKey::from_openssh(text).ok()
 }
 
-fn is_public_key(text: &str) -> bool {
-    let text = text.trim_start();
-    KEY_TYPES.iter().any(|kind| text.starts_with(kind))
+/// The `SHA256:` fingerprint `ssh-keygen -l` shows.
+fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+/// A key's fingerprint and comment, for people.
+fn shown(key: &PublicKey) -> String {
+    format!(
+        "{} {}",
+        fingerprint(key),
+        printable(key.comment().as_str_lossy())
+    )
+    .trim_end()
+    .to_owned()
+}
+
+fn same_key(a: &PublicKey, b: &PublicKey) -> bool {
+    a.key_data() == b.key_data()
 }
 
 fn expand_home(home: &Path, path: &Path) -> PathBuf {
@@ -102,259 +117,66 @@ impl Signer {
         ssh_add: PathBuf,
         home: PathBuf,
     ) -> Result<Signer> {
-        let mut signer = Signer {
-            public: String::new(),
-            key: Key::File(PathBuf::new()),
+        let lookup = Lookup {
             agent,
-            program,
             ssh_add,
             home,
         };
         let (public, key) = match spec.map(str::trim) {
-            Some(text) if is_public_key(text) => (text.to_owned(), Key::InAgent(text.to_owned())),
+            Some(text) if let Some(public) = parse(text) => (public, Key::InAgent),
             Some(fingerprint) if fingerprint.starts_with("SHA256:") => {
-                signer.key_with_fingerprint(fingerprint)?
+                lookup.key_with_fingerprint(fingerprint)?
             }
-            Some(path) => signer.key_in_file(&expand_home(&signer.home, Path::new(path)))?,
-            None => signer.default_key()?,
+            Some(path) => lookup.key_in_file(&expand_home(&lookup.home, Path::new(path)))?,
+            None => lookup.default_key()?,
         };
-        signer.public = public;
-        signer.key = key;
-        Ok(signer)
+        Ok(Signer {
+            public,
+            key,
+            lookup,
+            program,
+        })
     }
 
-    pub fn public_key(&self) -> &str {
-        &self.public
+    /// The public key, as an `authorized_keys` line.
+    pub fn public_key(&self) -> String {
+        self.public
+            .to_openssh()
+            .expect("a parsed key encodes again")
     }
 
     /// Which key this is and how it signs, for people.
     pub fn describe(&self) -> String {
-        let comment = self.public.split_whitespace().nth(2).unwrap_or_default();
-        let fingerprint = self.fingerprint().unwrap_or_else(|| key_part(&self.public));
         let from = match &self.key {
-            Key::InAgent(_) => match &self.agent {
-                Some(agent) => format!("through the agent at {}", agent.display()),
+            Key::InAgent => match &self.lookup.agent {
+                Some(agent) => format!("through the agent at {}", printable_path(agent)),
                 None => match std::env::var_os("SSH_AUTH_SOCK") {
                     Some(socket) => format!(
                         "through the agent at {} ($SSH_AUTH_SOCK)",
-                        PathBuf::from(socket).display()
+                        printable_path(Path::new(&socket))
                     ),
                     None => "through the agent, but $SSH_AUTH_SOCK isn't set".to_owned(),
                 },
             },
-            Key::File(path) => format!("with the key file {}", path.display()),
+            Key::File(path) => format!("with the key file {}", printable_path(path)),
         };
         format!(
-            "{fingerprint} {comment}\nSigned {from}, by {}",
-            self.program.display()
+            "{}\nSigned {from}, by {}",
+            shown(&self.public),
+            printable_path(&self.program)
         )
-    }
-
-    /// The key's SHA-256 fingerprint, from the agent or `ssh-keygen`.
-    fn fingerprint(&self) -> Option<String> {
-        let wanted = key_part(&self.public);
-        if let Some((_, fingerprint)) = self
-            .agent_keys()
-            .into_iter()
-            .find(|(key, _)| key_part(key) == wanted)
-        {
-            return Some(fingerprint);
-        }
-        let mut child = Command::new("ssh-keygen")
-            .args(["-l", "-E", "sha256", "-f", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        child
-            .stdin
-            .take()?
-            .write_all(format!("{}\n", self.public).as_bytes())
-            .ok()?;
-        let output = child.wait_with_output().ok()?;
-        let text = String::from_utf8(output.stdout).ok()?;
-        text.split_whitespace().nth(1).map(str::to_owned)
-    }
-
-    /// The agent's keys, as public key lines, and their SHA-256
-    /// fingerprints. Empty if there's no agent, or it holds none.
-    fn agent_keys(&self) -> Vec<(String, String)> {
-        let list = |flag: &[&str]| -> Option<Vec<String>> {
-            let mut command = Command::new(&self.ssh_add);
-            command
-                .args(flag)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            if let Some(agent) = &self.agent {
-                command.env("SSH_AUTH_SOCK", agent);
-            }
-            let output = command.output().ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let text = String::from_utf8(output.stdout).ok()?;
-            Some(text.lines().map(str::to_owned).collect())
-        };
-        let (Some(keys), Some(fingerprints)) = (list(&["-L"]), list(&["-l", "-E", "sha256"]))
-        else {
-            return Vec::new();
-        };
-        keys.into_iter()
-            .zip(fingerprints)
-            .filter(|(key, _)| is_public_key(key))
-            .map(|(key, line)| {
-                let fingerprint = line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_owned();
-                (key, fingerprint)
-            })
-            .collect()
-    }
-
-    fn in_agent(&self, public: &str) -> bool {
-        let wanted = key_part(public);
-        self.agent_keys()
-            .iter()
-            .any(|(key, _)| key_part(key) == wanted)
-    }
-
-    fn key_with_fingerprint(&self, fingerprint: &str) -> Result<(String, Key)> {
-        match self
-            .agent_keys()
-            .into_iter()
-            .find(|(_, listed)| listed == fingerprint)
-        {
-            Some((public, _)) => Ok((public.clone(), Key::InAgent(public))),
-            None => bail!(
-                "the SSH agent{} has no key {fingerprint}; {}",
-                self.agent_shown(),
-                self.agent_listing()
-            ),
-        }
-    }
-
-    /// A key file: a public one, signed with through the agent, or by the
-    /// private key beside it when the agent doesn't hold it; or a private
-    /// one, whose public key is beside it.
-    fn key_in_file(&self, path: &Path) -> Result<(String, Key)> {
-        let (public_path, private_path) = if path.extension().is_some_and(|ext| ext == "pub") {
-            (path.to_owned(), path.with_extension(""))
-        } else {
-            let mut public = path.as_os_str().to_owned();
-            public.push(".pub");
-            (PathBuf::from(public), path.to_owned())
-        };
-        let public = std::fs::read_to_string(&public_path)
-            .with_context(|| format!("reading your SSH key {}", public_path.display()))?
-            .trim()
-            .to_owned();
-        if self.in_agent(&public) {
-            return Ok((public.clone(), Key::InAgent(public)));
-        }
-        if private_path.is_file() {
-            return Ok((public, Key::File(private_path)));
-        }
-        bail!(
-            "the SSH agent{} doesn't hold {}, and there's no private key {}; {}",
-            self.agent_shown(),
-            public_path.display(),
-            private_path.display(),
-            self.agent_listing()
-        )
-    }
-
-    /// `~/.ssh/id_ed25519` if the agent holds it, else the agent's only
-    /// key, else the `~/.ssh/id_ed25519` file. The agent comes first, since
-    /// a password manager's keys are only there, and a key file left over
-    /// may be one no host knows.
-    fn default_key(&self) -> Result<(String, Key)> {
-        let public_path = self.home.join(".ssh/id_ed25519.pub");
-        let private_path = self.home.join(".ssh/id_ed25519");
-        let default = std::fs::read_to_string(&public_path)
-            .ok()
-            .map(|text| text.trim().to_owned());
-        if let Some(public) = &default
-            && self.in_agent(public)
-        {
-            return Ok((public.clone(), Key::InAgent(public.clone())));
-        }
-        let mut keys = self.agent_keys();
-        if keys.len() == 1 {
-            let (public, _) = keys.remove(0);
-            return Ok((public.clone(), Key::InAgent(public)));
-        }
-        if let Some(public) = default
-            && private_path.is_file()
-        {
-            return Ok((public, Key::File(private_path)));
-        }
-        if keys.is_empty() {
-            bail!(
-                "no SSH key to sign in with: the agent{} has none, and there's no \
-                 ~/.ssh/id_ed25519; set `key` under `[sync]` in your butter config",
-                self.agent_shown()
-            );
-        }
-        bail!(
-            "the SSH agent{} has several keys; say which to sign in with in your butter \
-             config, such as `[sync]` `key = \"{}\"`. {}",
-            self.agent_shown(),
-            keys[0].1,
-            self.agent_listing()
-        )
-    }
-
-    fn agent_shown(&self) -> String {
-        match &self.agent {
-            Some(agent) => format!(" at {}", agent.display()),
-            None => String::new(),
-        }
-    }
-
-    /// What the agent holds, for an error.
-    fn agent_listing(&self) -> String {
-        let keys = self.agent_keys();
-        if keys.is_empty() {
-            return "the agent holds no keys, or can't be reached; `[sync] agent` says which \
-                    to ask"
-                .to_owned();
-        }
-        let listed: Vec<String> = keys
-            .iter()
-            .map(|(key, fingerprint)| {
-                let comment = key.split_whitespace().nth(2).unwrap_or_default();
-                format!("{fingerprint} {comment}").trim_end().to_owned()
-            })
-            .collect();
-        format!("it holds {}", listed.join(", "))
     }
 
     /// Signs `statement` in `namespace`, as `ssh-keygen -Y sign` does, and
     /// returns the armored signature.
     pub fn sign(&self, namespace: &str, statement: &str) -> Result<String> {
-        let dir = std::env::temp_dir().join(format!(
-            "butter-sign-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .with_context(|| format!("making {}", dir.display()))?;
-        let signed = self.sign_in_dir(&dir, namespace, statement);
-        let _ = std::fs::remove_dir_all(&dir);
-        signed
-    }
-
-    fn sign_in_dir(&self, dir: &Path, namespace: &str, statement: &str) -> Result<String> {
+        // Private to this user, and removed when it goes out of scope.
+        let dir = tempfile::Builder::new()
+            .prefix("butter-sign-")
+            .tempdir()
+            .context("making a directory to sign in")?;
         let write = |name: &str, text: &str| -> Result<PathBuf> {
-            let path = dir.join(name);
+            let path = dir.path().join(name);
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -367,45 +189,212 @@ impl Signer {
         let message = write("statement", statement)?;
         let mut command = Command::new(&self.program);
         command.args(["-Y", "sign", "-n", namespace, "-f"]);
-        let shown = match &self.key {
-            Key::InAgent(public) => {
-                command
-                    .arg(write("key.pub", &format!("{public}\n"))?)
-                    .arg("-U");
-                key_part(public)
+        match &self.key {
+            Key::InAgent => {
+                let public = format!("{}\n", self.public_key());
+                command.arg(write("key.pub", &public)?).arg("-U");
             }
             Key::File(path) => {
                 command.arg(path);
-                path.display().to_string()
             }
-        };
+        }
         command.arg(&message);
-        if let Some(agent) = &self.agent {
+        if let Some(agent) = &self.lookup.agent {
             command.env("SSH_AUTH_SOCK", agent);
         }
-        // A passphrase or a password manager's prompt goes to the terminal.
-        let output = command
+        // A passphrase or a password manager's prompt is asked for on the
+        // terminal. What the program says, such as asking for a security
+        // key's touch, is passed on as it comes, but for ssh-keygen's notes
+        // on which files it read and wrote, and kept for an error.
+        command
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .with_context(|| format!("running {}", self.program.display()))?;
-        if !output.status.success() {
-            let said = String::from_utf8_lossy(&output.stderr);
+            .stderr(Stdio::piped());
+        let mut child = retry_busy(|| command.spawn())
+            .with_context(|| format!("running {}", printable_path(&self.program)))?;
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let said = std::thread::spawn(move || {
+            use std::io::BufRead;
+
+            let mut said = Vec::new();
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let noise =
+                    line.starts_with("Signing file ") || line.starts_with("Write signature to ");
+                if !noise {
+                    eprintln!("{}", printable(&line));
+                    said.push(line);
+                }
+            }
+            said
+        });
+        let status = child.wait()?;
+        let said = said.join().unwrap_or_default();
+        if !status.success() {
             let mut reason = format!(
-                "{} couldn't sign in with {shown}: {}",
-                self.program.display(),
-                said.trim()
+                "{} couldn't sign in with {} ({status})",
+                printable_path(&self.program),
+                shown(&self.public)
             );
-            if matches!(self.key, Key::InAgent(_)) {
-                reason.push_str(&format!("; {}", self.agent_listing()));
+            if let Some(last) = said.last() {
+                reason.push_str(&format!(": {}", printable(last)));
+            }
+            if self.key == Key::InAgent {
+                reason.push_str(&format!("; {}", self.lookup.agent_listing()));
             }
             bail!(reason);
         }
-        let signature = dir.join("statement.sig");
-        std::fs::read_to_string(&signature)
-            .with_context(|| format!("{} wrote no signature", self.program.display()))
+        std::fs::read_to_string(dir.path().join("statement.sig"))
+            .with_context(|| format!("{} wrote no signature", printable_path(&self.program)))
     }
+}
+
+impl Lookup {
+    /// The agent's keys. Empty if there's no agent, or it holds none.
+    fn agent_keys(&self) -> Vec<PublicKey> {
+        let mut command = Command::new(&self.ssh_add);
+        command.arg("-L").stdin(Stdio::null()).stderr(Stdio::null());
+        if let Some(agent) = &self.agent {
+            command.env("SSH_AUTH_SOCK", agent);
+        }
+        let Ok(output) = retry_busy(|| command.output()) else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(parse)
+            .collect()
+    }
+
+    fn in_agent(&self, public: &PublicKey) -> bool {
+        self.agent_keys().iter().any(|key| same_key(key, public))
+    }
+
+    fn key_with_fingerprint(&self, wanted: &str) -> Result<(PublicKey, Key)> {
+        match self
+            .agent_keys()
+            .into_iter()
+            .find(|key| fingerprint(key) == wanted)
+        {
+            Some(public) => Ok((public, Key::InAgent)),
+            None => bail!(
+                "the SSH agent{} has no key {}; {}",
+                self.agent_shown(),
+                printable(wanted),
+                self.agent_listing()
+            ),
+        }
+    }
+
+    /// A key file: a public one, signed with through the agent, or by the
+    /// private key beside it when the agent doesn't hold it; or a private
+    /// one, whose public key is beside it.
+    fn key_in_file(&self, path: &Path) -> Result<(PublicKey, Key)> {
+        let (public_path, private_path) = if path.extension().is_some_and(|ext| ext == "pub") {
+            (path.to_owned(), path.with_extension(""))
+        } else {
+            let mut public = path.as_os_str().to_owned();
+            public.push(".pub");
+            (PathBuf::from(public), path.to_owned())
+        };
+        let text = std::fs::read_to_string(&public_path)
+            .with_context(|| format!("reading your SSH key {}", printable_path(&public_path)))?;
+        let public = parse(&text)
+            .with_context(|| format!("{} isn't an SSH public key", printable_path(&public_path)))?;
+        if self.in_agent(&public) {
+            return Ok((public, Key::InAgent));
+        }
+        if private_path.is_file() {
+            return Ok((public, Key::File(private_path)));
+        }
+        bail!(
+            "the SSH agent{} doesn't hold {}, and there's no private key {}; {}",
+            self.agent_shown(),
+            printable_path(&public_path),
+            printable_path(&private_path),
+            self.agent_listing()
+        )
+    }
+
+    /// `~/.ssh/id_ed25519` if the agent holds it, else the agent's only
+    /// key, else, if the agent has none, the `~/.ssh/id_ed25519` file. The
+    /// agent comes first, since a password manager's keys are only there,
+    /// and a key file left over may be one no host knows; with several
+    /// agent keys, which one is asked for rather than guessed.
+    fn default_key(&self) -> Result<(PublicKey, Key)> {
+        let public_path = self.home.join(".ssh/id_ed25519.pub");
+        let private_path = self.home.join(".ssh/id_ed25519");
+        let default = std::fs::read_to_string(&public_path)
+            .ok()
+            .and_then(|text| parse(&text));
+        let mut keys = self.agent_keys();
+        if let Some(public) = &default
+            && keys.iter().any(|key| same_key(key, public))
+        {
+            return Ok((public.clone(), Key::InAgent));
+        }
+        match keys.len() {
+            1 => Ok((keys.remove(0), Key::InAgent)),
+            0 => match default {
+                Some(public) if private_path.is_file() => Ok((public, Key::File(private_path))),
+                _ => bail!(
+                    "no SSH key to sign in with: the agent{} has none, and there's no \
+                     ~/.ssh/id_ed25519; set `key` under `[sync]` in your butter config",
+                    self.agent_shown()
+                ),
+            },
+            _ => bail!(
+                "the SSH agent{} has several keys; say which to sign in with in your butter \
+                 config, such as `[sync]` `key = \"{}\"`. {}",
+                self.agent_shown(),
+                fingerprint(&keys[0]),
+                self.agent_listing()
+            ),
+        }
+    }
+
+    fn agent_shown(&self) -> String {
+        match &self.agent {
+            Some(agent) => format!(" at {}", printable_path(agent)),
+            None => String::new(),
+        }
+    }
+
+    /// What the agent holds, for an error.
+    fn agent_listing(&self) -> String {
+        let keys = self.agent_keys();
+        if keys.is_empty() {
+            return "the agent holds no keys, or can't be reached; `[sync] agent` says which \
+                    to ask"
+                .to_owned();
+        }
+        let listed: Vec<String> = keys.iter().map(shown).collect();
+        format!("it holds {}", listed.join(", "))
+    }
+}
+
+/// Runs `start`, again a few times if the program is busy being written,
+/// as just after it's installed or updated.
+fn retry_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match start() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn printable_path(path: &Path) -> String {
+    printable(&path.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -414,10 +403,16 @@ mod tests {
 
     use super::*;
 
+    /// Keys made for these tests with `ssh-keygen`, and the fingerprints
+    /// it showed, whose private halves were thrown away.
     const ED: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOb0X8yBMqWbYV4rBA0e9LXAvC2b4lQeVfSthRk2xuMB";
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINGmLesjUBrmLvLTxDxMVUyY+Gkmpzf3oSQkAZUVDwLY";
+    const ED_PRINT: &str = "SHA256:bZoH5Wttf4zjLm4bPq3gDaCph8KPCSEiCjLkQEbCSjw";
     const OTHER: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHH2N4Q0yCXyUJ0+9a+DZ9w+7OmNk3sTkqS5cRbwvIuH";
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHKdGe95i/sqTrNQop+20gCwfZbIQaEXD50Aa2g0b82K";
+    const OTHER_PRINT: &str = "SHA256:QIKivymOKp1UrF9yKl0k6jcsaxScx2pouVQkiTrEJNY";
+    const THIRD: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPu8UNJvjYnjrnhSfOgOf4/Wci48esdNdDdb/p++See+";
 
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -429,29 +424,16 @@ mod tests {
     /// A stand-in `ssh-add` whose agent holds `keys`, and records the
     /// socket it was asked about.
     fn agent_with(dir: &Path, keys: &[(&str, &str)]) -> PathBuf {
-        let long: Vec<String> = keys
+        let listed: String = keys
             .iter()
-            .map(|(key, comment)| format!("{key} {comment}"))
-            .collect();
-        let short: Vec<String> = keys
-            .iter()
-            .enumerate()
-            .map(|(n, (_, comment))| format!("256 SHA256:key{n} {comment} (ED25519)"))
+            .map(|(key, comment)| format!("{key} {comment}\\n"))
             .collect();
         script(
             dir,
             "ssh-add",
             &format!(
-                "echo \"$SSH_AUTH_SOCK\" > {0}/socket\nif [ \"$1\" = -L ]; then printf '{1}'; \
-                 else printf '{2}'; fi",
-                dir.display(),
-                long.iter()
-                    .map(|line| format!("{line}\\n"))
-                    .collect::<String>(),
-                short
-                    .iter()
-                    .map(|line| format!("{line}\\n"))
-                    .collect::<String>(),
+                "echo \"$SSH_AUTH_SOCK\" > {}/socket\n[ \"$1\" = -L ] && printf '{listed}'",
+                dir.display()
             ),
         )
     }
@@ -467,19 +449,32 @@ mod tests {
     }
 
     #[test]
+    fn fingerprints_match_ssh_keygens() {
+        assert_eq!(fingerprint(&parse(ED).unwrap()), ED_PRINT);
+        assert_eq!(fingerprint(&parse(OTHER).unwrap()), OTHER_PRINT);
+        // A file name that happens to start like a key isn't one.
+        assert!(parse("ssh-ed25519_work.pub").is_none());
+        assert!(parse(&format!("{ED}\n{OTHER}")).is_none());
+    }
+
+    #[test]
     fn a_key_is_named_by_its_text_its_fingerprint_or_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let ssh_add = agent_with(dir.path(), &[(ED, "work"), (OTHER, "home")]);
 
         // The key itself, as a password manager shows it.
         let signer = resolve(dir.path(), Some(&format!("{OTHER} home")), ssh_add.clone()).unwrap();
-        assert_eq!(signer.key, Key::InAgent(format!("{OTHER} home")));
+        assert_eq!(signer.key, Key::InAgent);
+        assert_eq!(signer.public_key(), format!("{OTHER} home"));
 
         // Its fingerprint, among the agent's keys.
-        let signer = resolve(dir.path(), Some("SHA256:key1"), ssh_add.clone()).unwrap();
-        assert_eq!(key_part(signer.public_key()), OTHER);
+        let signer = resolve(dir.path(), Some(OTHER_PRINT), ssh_add.clone()).unwrap();
+        assert_eq!(signer.public_key(), format!("{OTHER} home"));
         let error = resolve(dir.path(), Some("SHA256:nope"), ssh_add.clone()).unwrap_err();
-        assert!(error.to_string().contains("SHA256:key0 work"), "{error}");
+        assert!(
+            error.to_string().contains(&format!("{ED_PRINT} work")),
+            "{error}"
+        );
         // Asked at the configured socket.
         let socket = std::fs::read_to_string(dir.path().join("socket")).unwrap();
         assert_eq!(
@@ -492,14 +487,22 @@ mod tests {
         let public = dir.path().join("work.pub");
         std::fs::write(&public, format!("{ED} work\n")).unwrap();
         let signer = resolve(dir.path(), public.to_str(), ssh_add.clone()).unwrap();
-        assert!(matches!(signer.key, Key::InAgent(_)));
+        assert_eq!(signer.key, Key::InAgent);
         let mine = dir.path().join("mine.pub");
-        std::fs::write(&mine, "ssh-ed25519 AAAAmine me\n").unwrap();
+        std::fs::write(&mine, format!("{THIRD} me\n")).unwrap();
         let error = resolve(dir.path(), mine.to_str(), ssh_add.clone()).unwrap_err();
         assert!(error.to_string().contains("doesn't hold"), "{error}");
         std::fs::write(dir.path().join("mine"), "private").unwrap();
-        let signer = resolve(dir.path(), mine.to_str(), ssh_add).unwrap();
+        let signer = resolve(dir.path(), mine.to_str(), ssh_add.clone()).unwrap();
         assert_eq!(signer.key, Key::File(dir.path().join("mine")));
+
+        // Something in a key file that isn't a key is said to be so.
+        std::fs::write(&mine, "not a key\n").unwrap();
+        let error = resolve(dir.path(), mine.to_str(), ssh_add).unwrap_err();
+        assert!(
+            error.to_string().contains("isn't an SSH public key"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -511,33 +514,28 @@ mod tests {
         std::fs::write(ssh.join("id_ed25519"), "private").unwrap();
 
         // The default key, when the agent holds it.
-        let signer = resolve(
-            dir.path(),
-            None,
-            agent_with(dir.path(), &[(OTHER, "a"), (ED, "b")]),
-        )
-        .unwrap();
-        assert_eq!(key_part(signer.public_key()), ED);
-        assert!(matches!(signer.key, Key::InAgent(_)));
+        let agent = agent_with(dir.path(), &[(OTHER, "a"), (ED, "b")]);
+        let signer = resolve(dir.path(), None, agent).unwrap();
+        assert!(same_key(&signer.public, &parse(ED).unwrap()));
+        assert_eq!(signer.key, Key::InAgent);
 
         // Else the agent's only key, as with a password manager, though a
         // key file is there.
         let signer = resolve(dir.path(), None, agent_with(dir.path(), &[(OTHER, "home")])).unwrap();
-        assert_eq!(key_part(signer.public_key()), OTHER);
+        assert!(same_key(&signer.public, &parse(OTHER).unwrap()));
 
-        // Else the file.
-        let signer = resolve(dir.path(), None, agent_with(dir.path(), &[])).unwrap();
-        assert_eq!(signer.key, Key::File(ssh.join("id_ed25519")));
-
-        // With several keys and no file, it says how to choose.
-        std::fs::remove_file(ssh.join("id_ed25519")).unwrap();
-        let several = agent_with(
-            dir.path(),
-            &[(OTHER, "work"), ("ssh-ed25519 AAAAthird", "x")],
-        );
+        // With several, it asks which rather than taking the file.
+        let several = agent_with(dir.path(), &[(OTHER, "work"), (THIRD, "x")]);
         let error = resolve(dir.path(), None, several).unwrap_err().to_string();
         assert!(error.contains("several keys"), "{error}");
-        assert!(error.contains("key = \"SHA256:key0\""), "{error}");
+        assert!(
+            error.contains(&format!("key = \"{OTHER_PRINT}\"")),
+            "{error}"
+        );
+
+        // With none, the file.
+        let signer = resolve(dir.path(), None, agent_with(dir.path(), &[])).unwrap();
+        assert_eq!(signer.key, Key::File(ssh.join("id_ed25519")));
     }
 
     #[test]
@@ -557,7 +555,7 @@ mod tests {
             Some(ED),
             Some(dir.path().join("agent.sock")),
             program,
-            ssh_add,
+            ssh_add.clone(),
             dir.path().join("home"),
         )
         .unwrap();
@@ -572,23 +570,44 @@ mod tests {
             dir.path().join("agent.sock").to_str().unwrap()
         );
 
-        // A failure says what the agent holds.
+        // A failure says which key, what the program said, and what the
+        // agent holds.
         let failing = script(
             dir.path(),
             "failing",
-            "echo 'Couldn'\"'\"'t find key in agent' >&2; exit 1",
+            "echo 'Signing file x' >&2; echo 'Couldn'\\''t find key in agent' >&2; exit 1",
         );
         let signer = Signer::resolve(
             Some(OTHER),
             Some(dir.path().join("agent.sock")),
             failing,
-            agent_with(dir.path(), &[(ED, "work")]),
+            ssh_add,
             dir.path().join("home"),
         )
         .unwrap();
         let error = signer.sign("butter-auth", "x").unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("couldn't sign in with {OTHER_PRINT}")),
+            "{error}"
+        );
         assert!(error.contains("Couldn't find key in agent"), "{error}");
-        assert!(error.contains("it holds SHA256:key0 work"), "{error}");
+        assert!(!error.contains("Signing file"), "{error}");
+        assert!(
+            error.contains(&format!("it holds {ED_PRINT} work")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_an_agent_says_is_printed_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_add = agent_with(dir.path(), &[(ED, "evil\\033]0;title\\007")]);
+        let signer = resolve(dir.path(), Some(ED_PRINT), ssh_add).unwrap();
+        assert!(
+            !signer.describe().contains('\u{1b}'),
+            "{}",
+            signer.describe()
+        );
     }
 
     /// With OpenSSH installed: a throwaway agent holding a new key signs a
@@ -638,17 +657,19 @@ mod tests {
         assert!(added.success());
         // The private key file goes, so only the agent can sign.
         std::fs::remove_file(&key).unwrap();
+        let text = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        let wanted = fingerprint(&parse(&text).unwrap());
 
         let signed = (|| {
             let signer = Signer::resolve(
-                Some("SHA256:".to_owned() + &fingerprint(&key.with_extension("pub"))).as_deref(),
+                Some(&wanted),
                 Some(socket.clone()),
                 PathBuf::from("ssh-keygen"),
                 PathBuf::from("ssh-add"),
                 dir.path().to_owned(),
             )?;
             let signature = signer.sign("butter-test", "statement")?;
-            Ok::<_, anyhow::Error>((signer.public_key().to_owned(), signature))
+            Ok::<_, anyhow::Error>((signer.public_key(), signature))
         })();
         let _ = agent.kill();
         let _ = agent.wait();
@@ -674,16 +695,5 @@ mod tests {
             .write_all(b"statement")
             .unwrap();
         assert!(verify.wait().unwrap().success());
-    }
-
-    fn fingerprint(public: &Path) -> String {
-        let output = Command::new("ssh-keygen")
-            .args(["-l", "-E", "sha256", "-f"])
-            .arg(public)
-            .output()
-            .unwrap();
-        let text = String::from_utf8(output.stdout).unwrap();
-        let field = text.split_whitespace().nth(1).unwrap();
-        field.strip_prefix("SHA256:").unwrap().to_owned()
     }
 }

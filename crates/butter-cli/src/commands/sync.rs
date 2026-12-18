@@ -31,8 +31,9 @@ enum RemoteCommand {
     /// Show the SSH key butter signs in to a remote with, and how, without
     /// signing anything.
     Key {
-        #[arg(default_value = "origin")]
-        name: String,
+        /// The remote; without one, `origin` if there is one, or else
+        /// `[sync] key`.
+        name: Option<String>,
     },
 }
 
@@ -79,7 +80,16 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
         }
         RemoteCommand::Key { name } => {
             let repo = ui::open_repo_for_reading(global)?;
-            let configured = remote::get(&repo, &name).ok().and_then(|config| config.key);
+            let configured = match name {
+                Some(name) => remote::get(&repo, &name)?.key,
+                None if remote::list(&repo)?
+                    .iter()
+                    .any(|(name, _)| name == "origin") =>
+                {
+                    remote::get(&repo, "origin")?.key
+                }
+                None => None,
+            };
             let signer = crate::ssh::Signer::for_remote(&repo, configured.as_deref())?;
             println!("{}", signer.describe());
         }

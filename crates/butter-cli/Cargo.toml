@@ -20,6 +20,8 @@ clap.workspace = true
 jiff.workspace = true
 rustix = { workspace = true, features = ["process"] }
 rustls.workspace = true
+ssh-key.workspace = true
+tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
@@ -29,7 +31,6 @@ ureq.workspace = true
 butter-core = { workspace = true, features = ["test-support"] }
 assert_cmd.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true
