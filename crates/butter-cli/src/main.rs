@@ -21,6 +21,7 @@ struct Cli {
 enum Command {
     Agents(commands::agents::Args),
     Bookmark(commands::bookmark::Args),
+    Clone(commands::sync::CloneArgs),
     Describe(commands::describe::Args),
     Diff(commands::diff::Args),
     Fetch(commands::sync::FetchArgs),
@@ -56,6 +57,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Agents(args) => commands::agents::run(&cli.global, args),
         Command::Bookmark(args) => commands::bookmark::run(&cli.global, args),
+        Command::Clone(args) => commands::sync::clone(&cli.global, args),
         Command::Describe(args) => commands::describe::run(&cli.global, args),
         Command::Diff(args) => commands::diff::run(&cli.global, args),
         Command::Fetch(args) => commands::sync::fetch(&cli.global, args),

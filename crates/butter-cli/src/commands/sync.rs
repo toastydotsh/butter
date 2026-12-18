@@ -109,18 +109,98 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
     Ok(())
 }
 
+/// Fetches from `remote`, signing in only if the host asks: public
+/// repositories need no sign-in, and others answer 401.
+fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetch::Fetched> {
+    let client = connect(repo, remote, https, false)?;
+    Ok(match fetch::fetch(repo, remote, &client) {
+        Err(butter_core::Error::Host { status: 401, .. }) => {
+            let client = connect(repo, remote, https, true)?;
+            fetch::fetch(repo, remote, &client)?
+        }
+        other => other?,
+    })
+}
+
+/// Copy a repository from a host into a new directory, and check out its
+/// default bookmark.
+#[derive(clap::Args)]
+pub struct CloneArgs {
+    /// The repository's URL, such as https://toasty.sh/essam/project.
+    url: String,
+
+    /// The directory to create. Defaults to the last part of the URL.
+    dir: Option<std::path::PathBuf>,
+
+    /// The bookmark to check out, instead of the host's default.
+    #[arg(short, long)]
+    bookmark: Option<String>,
+}
+
+pub fn clone(global: &ui::Global, args: CloneArgs) -> Result<()> {
+    let base = BaseUrl::parse(&args.url)?;
+    let name = match &args.dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let last = base.path.rsplit('/').find(|part| !part.is_empty());
+            match last {
+                Some(last) if last != "." && last != ".." => last.into(),
+                _ => bail!("can't tell a directory name from the URL; give one"),
+            }
+        }
+    };
+    let dir = global.dir()?.join(name);
+    let created = !dir.exists();
+    if !created {
+        let empty = std::fs::read_dir(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .next()
+            .is_none();
+        if !empty {
+            bail!("{} already exists and isn't empty", dir.display());
+        }
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dir = dir.canonicalize()?;
+    match clone_into(&dir, &base, args.bookmark.as_deref()) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Nothing half-made is left behind: what was there was empty.
+            let _ = if created {
+                std::fs::remove_dir_all(&dir)
+            } else {
+                std::fs::remove_dir_all(dir.join(butter_core::repo::REPO_DIR))
+            };
+            Err(err)
+        }
+    }
+}
+
+fn clone_into(dir: &std::path::Path, base: &BaseUrl, bookmark: Option<&str>) -> Result<()> {
+    let mut repo = Repo::init(dir, butter_core::config::global_config_path().as_deref())?;
+    remote::add(&repo, "origin", &base.url)?;
+    let https = https_for(&repo, "origin")?;
+    let fetched = fetch_signing_in(&mut repo, "origin", &https)?;
+    let cloned = butter_core::sync::clone::finish(
+        &mut repo,
+        "origin",
+        bookmark,
+        fetched.default_bookmark.as_deref(),
+    )?;
+    println!(
+        "Cloned {} into {}, on {}: {}",
+        ui::printable(&base.url),
+        dir.display(),
+        ui::printable(&cloned.bookmark),
+        ui::commit_line(&repo, &cloned.commit)?
+    );
+    Ok(())
+}
+
 pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
     let mut repo = ui::open_repo_to_read(global)?;
     let https = https_for(&repo, &args.remote)?;
-    // Public repositories need no sign-in; others answer 401.
-    let client = connect(&repo, &args.remote, &https, false)?;
-    let fetched = match fetch::fetch(&mut repo, &args.remote, &client) {
-        Err(butter_core::Error::Host { status: 401, .. }) => {
-            let client = connect(&repo, &args.remote, &https, true)?;
-            fetch::fetch(&mut repo, &args.remote, &client)?
-        }
-        other => other?,
-    };
+    let fetched = fetch_signing_in(&mut repo, &args.remote, &https)?;
     if fetched.moved.is_empty() {
         println!("Nothing changed on {}.", ui::printable(&args.remote));
     }
