@@ -556,6 +556,57 @@ impl<'a> Client<'a> {
         Ok(response.body)
     }
 
+    /// Which of `ids`, large files, the host doesn't have for this
+    /// repository. At most 1,000 at once.
+    pub fn large_missing(&self, ids: &[ObjectId]) -> Result<Vec<ObjectId>> {
+        #[derive(Deserialize)]
+        struct Missing {
+            missing: Vec<String>,
+        }
+        let answer: Missing = self.json(
+            "POST",
+            "/butter/v1/large/check",
+            Some(json!({ "ids": ids.iter().map(ObjectId::to_hex).collect::<Vec<_>>() })),
+        )?;
+        let asked: std::collections::HashSet<&ObjectId> = ids.iter().collect();
+        let mut missing = Vec::new();
+        for hex in answer.missing {
+            let id = ObjectId::from_hex(&hex)
+                .filter(|id| asked.contains(id))
+                .ok_or_else(|| {
+                    Error::Sync("the host named a large file it wasn't asked about".to_owned())
+                })?;
+            missing.push(id);
+        }
+        Ok(missing)
+    }
+
+    /// Uploads a large file's contents, which `open` reads.
+    pub fn put_large(
+        &self,
+        id: &ObjectId,
+        open: &dyn Fn() -> Result<Box<dyn Read + Send>>,
+    ) -> Result<()> {
+        let path = format!("/butter/v1/large/{}", id.to_hex());
+        let make = || Ok(Body::Reader(open()?));
+        self.send("PUT", &path, "application/octet-stream", &make)?;
+        Ok(())
+    }
+
+    /// Downloads a large file's contents, unchecked: the caller checks them
+    /// against the ID.
+    pub fn get_large(&self, id: &ObjectId) -> Result<Box<dyn Read + Send>> {
+        let path = format!("/butter/v1/large/{}", id.to_hex());
+        let response = self.send("GET", &path, "", &|| Ok(Body::Empty))?;
+        if response.content_type != "application/octet-stream" {
+            return Err(Error::Sync(format!(
+                "the host answered for a large file with {:?}, not its contents",
+                response.content_type
+            )));
+        }
+        Ok(response.body)
+    }
+
     /// Pushes bookmark updates with the pack `open` reads. `header` is the
     /// push header's JSON. Returns the host's bookmarks after the push.
     pub fn push(

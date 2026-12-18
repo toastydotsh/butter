@@ -624,3 +624,33 @@ fn releases_json() {
         }),
     );
 }
+
+#[test]
+fn large_files_json() {
+    let video = b"a large file's contents\n".to_vec();
+    let tool = b"#!/bin/sh\necho a large executable\n".to_vec();
+    let tree = Tree::new(vec![
+        TreeEntry {
+            name: b"tool".to_vec(),
+            kind: EntryKind::LargeExecutable,
+            id: id_of(ObjectKind::Blob, &tool),
+        },
+        TreeEntry {
+            name: b"video.bin".to_vec(),
+            kind: EntryKind::LargeFile,
+            id: id_of(ObjectKind::Blob, &video),
+        },
+    ])
+    .unwrap();
+    check(
+        "large-files.json",
+        json!({
+            "description": "A tree with a large file (kind 5) and a large executable (kind 6). Each entry's ID is the blob ID its contents would have, though the contents are never in a pack: they're uploaded and downloaded apart. A host checks uploaded contents by hashing them the same way.",
+            "contents": [
+                {"name": "tool", "kind": 6, "body": hex(&tool), "id": id_of(ObjectKind::Blob, &tool).to_hex()},
+                {"name": "video.bin", "kind": 5, "body": hex(&video), "id": id_of(ObjectKind::Blob, &video).to_hex()},
+            ],
+            "tree": object_vector(ObjectKind::Tree, &tree.encode()),
+        }),
+    );
+}

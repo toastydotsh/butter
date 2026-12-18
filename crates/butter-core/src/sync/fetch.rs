@@ -252,6 +252,8 @@ pub(crate) fn references(kind: ObjectKind, body: &[u8]) -> Result<Vec<(ObjectId,
             .map_err(damaged)?
             .entries()
             .iter()
+            // A large file's contents never come in a pack.
+            .filter(|entry| !entry.kind.is_large())
             .map(|entry| {
                 let kind = match entry.kind {
                     EntryKind::Tree => ObjectKind::Tree,

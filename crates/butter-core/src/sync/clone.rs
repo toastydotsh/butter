@@ -25,6 +25,7 @@ pub fn finish(
     remote: &str,
     chosen: Option<&str>,
     host_default: Option<&str>,
+    before_checkout: &mut dyn FnMut(&Repo, &ObjectId) -> Result<()>,
 ) -> Result<Option<Cloned>> {
     let has_bookmarks = repo
         .view()
@@ -49,6 +50,8 @@ pub fn finish(
         .copied()
         .ok_or_else(|| Error::Sync(format!("{remote} has no bookmark named {name:?}")))?;
     bookmark::set(repo, name, commit)?;
+    // Such as getting the large files the checkout needs.
+    before_checkout(repo, &commit)?;
     new_on(repo, commit, String::new())?;
     Ok(Some(Cloned {
         bookmark: name.to_owned(),

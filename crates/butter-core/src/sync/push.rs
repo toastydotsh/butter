@@ -308,6 +308,8 @@ fn push_unlocked(
     }
     let commits = commits_to_send(repo, &new_targets, &known_commits)?;
     let parts = plan_parts(repo, &commits, &known_objects)?;
+    // The host needs them before it accepts a push that refers to them.
+    super::large::upload_for(repo, client, &commits, &known_objects)?;
 
     // Reviews and timelines for every pushed commit, every bookmark target
     // even if already pushed, so a push can deliver just those, and ones
@@ -746,6 +748,8 @@ fn plan_parts(
             for entry in tree.entries() {
                 if entry.kind == EntryKind::Tree {
                     stack.push((entry.id, false));
+                } else if entry.kind.is_large() {
+                    // Uploaded apart, before the push.
                 } else if sent.insert(entry.id) {
                     objects.push((entry.id, ObjectKind::Blob));
                 }

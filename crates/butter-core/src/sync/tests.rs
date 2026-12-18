@@ -143,7 +143,8 @@ fn pack_of(repo: &Repo, commit: &ObjectId) -> Vec<u8> {
     let mut writer = PackWriter::new(Vec::new()).unwrap();
     let commit_body: Commit = repo.read_commit(commit).unwrap();
     let tree: Tree = repo.store().read(&commit_body.tree).unwrap();
-    for entry in tree.entries() {
+    // Large files never go in a pack.
+    for entry in tree.entries().iter().filter(|entry| !entry.kind.is_large()) {
         let blob = repo.store().read_blob(&entry.id).unwrap();
         writer.object(ObjectKind::Blob, &blob).unwrap();
     }
@@ -211,12 +212,14 @@ fn a_clone_checks_out_the_hosts_default_bookmark() {
     assert_eq!(fetched.default_bookmark.as_deref(), Some("main"));
 
     // Choosing a bookmark the host doesn't have, or none, changes nothing.
-    let error = super::clone::finish(&mut repo, "origin", Some("gone"), None).unwrap_err();
+    let error = super::clone::finish(&mut repo, "origin", Some("gone"), None, &mut |_, _| Ok(()))
+        .unwrap_err();
     assert!(error.to_string().contains("no bookmark named"), "{error}");
-    let error = super::clone::finish(&mut repo, "origin", None, None).unwrap_err();
+    let error =
+        super::clone::finish(&mut repo, "origin", None, None, &mut |_, _| Ok(())).unwrap_err();
     assert!(error.to_string().contains("-b NAME"), "{error}");
 
-    let cloned = super::clone::finish(&mut repo, "origin", None, Some("main"))
+    let cloned = super::clone::finish(&mut repo, "origin", None, Some("main"), &mut |_, _| Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!(cloned.commit, main);
@@ -242,12 +245,12 @@ fn cloning_a_repository_with_no_bookmarks_keeps_it() {
     let client = Client::new(&script, base());
     fetch::fetch(&mut repo, "origin", &client).unwrap();
     assert_eq!(
-        super::clone::finish(&mut repo, "origin", None, None).unwrap(),
+        super::clone::finish(&mut repo, "origin", None, None, &mut |_, _| Ok(())).unwrap(),
         None
     );
     // Even one whose host names a default it doesn't have yet.
     assert_eq!(
-        super::clone::finish(&mut repo, "origin", None, Some("main")).unwrap(),
+        super::clone::finish(&mut repo, "origin", None, Some("main"), &mut |_, _| Ok(())).unwrap(),
         None
     );
 }
@@ -356,6 +359,142 @@ fn fetching_a_signed_copy_of_an_unsigned_release_adds_the_signature() {
         here.signature,
         crate::release::Signature::SignedBy("Mohammad".to_owned())
     );
+}
+
+/// A repository whose `main` has a large file holding `contents`.
+fn repo_with_large(dir: &std::path::Path, contents: &[u8]) -> (Repo, ObjectId, ObjectId) {
+    let repo = init_with_origin(dir, None);
+    std::fs::write(
+        dir.join(".butter.toml"),
+        "[large_files]\npatterns = [\"*.bin\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("video.bin"), contents).unwrap();
+    drop(repo);
+    let mut repo = Repo::open(dir, None, &mut || {}).unwrap();
+    snapshot(&mut repo).unwrap();
+    let main = repo.working_copy_commit_id().unwrap();
+    bookmark::set(&mut repo, "main", main).unwrap();
+    let large = ObjectId::hash(ObjectKind::Blob, contents);
+    assert!(repo.store().contains_large(&large));
+    (repo, main, large)
+}
+
+#[test]
+fn a_push_uploads_the_large_files_the_host_lacks_and_never_packs_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _, large) = repo_with_large(dir.path(), b"large contents");
+
+    // A host without the feature is refused before anything is sent.
+    let script = Script::default().json(200, info()).json(200, info());
+    let client = Client::new(&script, base());
+    let error = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(error.to_string().contains("doesn't support"), "{error}");
+
+    let script = Script::default()
+        .json(200, info())
+        .json(200, info_with(&["large-files"]))
+        .json(200, json!({"missing": [large.to_hex()]}))
+        .json(200, json!({}))
+        .echo_push();
+    let client = Client::new(&script, base());
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    let requests = script.requests.borrow();
+    let check = requests
+        .iter()
+        .find(|r| r.url.ends_with("/large/check"))
+        .unwrap();
+    let asked: Value = serde_json::from_slice(&check.body).unwrap();
+    assert_eq!(asked, json!({"ids": [large.to_hex()]}));
+    let put = requests.iter().find(|r| r.method == "PUT").unwrap();
+    assert!(
+        put.url
+            .ends_with(&format!("/butter/v1/large/{}", large.to_hex()))
+    );
+    assert_eq!(put.body, b"large contents");
+    let pack = requests.iter().find(|r| r.url.ends_with("/push")).unwrap();
+    assert!(!object_ids(&pack.body).contains(&large));
+}
+
+#[test]
+fn a_clone_downloads_the_large_files_it_checks_out() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main, large) = repo_with_large(source_dir.path(), b"large contents");
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let mut listed = bookmarks_json(&main);
+    listed["default"] = json!("main");
+    let script = Script::default()
+        .json(200, listed)
+        .pack(pack_of(&source, &main))
+        .json(200, info_with(&["large-files"]))
+        .raw(
+            200,
+            "application/octet-stream",
+            b"large contents".to_vec(),
+            false,
+        );
+    let client = Client::new(&script, base());
+    let fetched = fetch::fetch(&mut repo, "origin", &client).unwrap();
+    assert!(!repo.store().contains_large(&large));
+
+    let mut download = |repo: &Repo, commit: &ObjectId| {
+        let tree = repo.read_commit(commit)?.tree;
+        let missing: Vec<ObjectId> = crate::large::in_tree(repo, &tree, true)?
+            .into_iter()
+            .map(|file| file.id)
+            .collect();
+        assert_eq!(missing, [large]);
+        super::large::download(repo, &client, &missing).map(|_| ())
+    };
+    super::clone::finish(
+        &mut repo,
+        "origin",
+        None,
+        fetched.default_bookmark.as_deref(),
+        &mut download,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("video.bin")).unwrap(),
+        b"large contents"
+    );
+}
+
+#[test]
+fn downloaded_large_files_must_match_their_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_with_origin(dir.path(), None);
+    let wanted = ObjectId::hash(ObjectKind::Blob, b"the real thing");
+    let script = Script::default()
+        .json(200, info_with(&["large-files"]))
+        .raw(
+            200,
+            "application/octet-stream",
+            b"something else".to_vec(),
+            false,
+        );
+    let client = Client::new(&script, base());
+    let error = super::large::download(&repo, &client, &[wanted]).unwrap_err();
+    assert!(
+        error.to_string().contains("not the file asked for"),
+        "{error}"
+    );
+    assert!(repo.store().list_large().unwrap().is_empty());
+
+    let script = Script::default()
+        .json(200, info_with(&["large-files"]))
+        .raw(
+            200,
+            "application/octet-stream",
+            b"the real thing".to_vec(),
+            false,
+        );
+    let client = Client::new(&script, base());
+    let bytes = super::large::download(&repo, &client, &[wanted]).unwrap();
+    assert_eq!(bytes, 14);
+    assert!(repo.store().contains_large(&wanted));
 }
 
 #[test]
