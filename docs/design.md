@@ -125,8 +125,9 @@ diff` says a large file changed, with its sizes, without comparing it, and
 and SHA-256, but not having one isn't damage. Garbage collection keeps the
 ones the kept history refers to, and `butter remove-file` removes one a
 timeline left like any other file. Every transfer with a host must keep up
-8 KiB/s over each minute, so a host that sends a byte at a time can't hold
-a download open.
+8 KiB/s over each minute spent waiting on the host, so a host that sends a
+byte at a time can't hold a download open; time the client spends on what
+it read doesn't count.
 
 ### Ignored files
 
@@ -737,12 +738,15 @@ the protocol to never carry views, so another machine's workspace paths
 can't arrive. A view's heads can still include commits with visible
 descendants, which nothing depends on, since sync uses bookmarks.
 
-- On macOS, checkout refuses a tree with names that differ only in case,
+- Checkout refuses a tree with two names the filesystem treats as one,
   files or directories, so a tree with `src/A/x` and `src/a/y` can't be
-  checked out there. It folds case with Unicode lowercasing, which misses
-  pairs the filesystem's folding matches, such as `ß` and `SS` or a final
-  `ς`, and it doesn't detect names that differ only in Unicode
-  normalization.
+  checked out on macOS. It probes whether the filesystem ignores case and
+  whether it ignores Unicode normalization, as APFS does even when it's
+  case-sensitive, and folds names the way Unicode's canonical caseless
+  matching does, so `ß` matches `SS` and `é` matches `e` with a combining
+  accent. A filesystem whose own tables differ, such as one that folds
+  less, can see a collision it would have allowed, which only refuses the
+  checkout.
 - Butter relies on file locks, which network filesystems such as NFS don't
   provide reliably. Repositories and workspaces must be on local disks.
 - Undo and redo read back through the operation log only as far as their
@@ -763,8 +767,14 @@ descendants, which nothing depends on, since sync uses bookmarks.
   do.
 - A large file's record, which lets butter skip reading it again, guards
   against accidents, not tampering: whatever can write `.butter` can write
-  a record that vouches for changed contents. Checkout still hashes what it
-  writes, and `butter verify` reads every large file.
+  a record that vouches for changed contents, as it could write a tree. A
+  record that's wrong, or contents that rot on disk without their inode or
+  times changing, or that another process rewrites at the same size within
+  one tick of a kernel's coarse timestamps, are found only by the checkout
+  that writes the file, after it's recorded, or by `butter verify`, which
+  reads every large file. A Git LFS conversion must check the SHA-256
+  against the contents rather than trust an entry, since only a host checks
+  that on push.
 - `butter remove-file` deletes a file's contents but not its name, which
   stays in the timeline's trees. Contents a pushed or otherwise visible
   commit holds can't be removed, here or on a host; that needs rewriting
@@ -869,8 +879,6 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - A push holds its remote's lock while it waits for its workspace's lock to
   record, so a command holding that workspace for long, such as a large
   snapshot, also holds up other workspaces' pushes to the same remote.
-- A host that sends one byte just under every two minutes keeps a command
-  waiting. Butter checks for stalls, not slow throughput.
 - A key in `/var/lib/butter-review-keys` belongs to a user ID. If the user
   is deleted and the ID reused, the new account gets the old key, so delete
   the key with the user.
