@@ -217,10 +217,15 @@ impl Signer {
             use std::io::BufRead;
 
             let mut said = Vec::new();
-            for line in std::io::BufReader::new(stderr)
-                .lines()
-                .map_while(Result::ok)
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut bytes = Vec::new();
+            // Read as bytes, so one that isn't UTF-8 doesn't stop it.
+            while reader
+                .read_until(b'\n', &mut bytes)
+                .is_ok_and(|read| read > 0)
             {
+                let line = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+                bytes.clear();
                 let noise =
                     line.starts_with("Signing file ") || line.starts_with("Write signature to ");
                 if !noise {
@@ -252,8 +257,9 @@ impl Signer {
 }
 
 impl Lookup {
-    /// The agent's keys. Empty if there's no agent, or it holds none.
-    fn agent_keys(&self) -> Vec<PublicKey> {
+    /// The lines `ssh-add -L` lists. Empty if there's no agent, or it
+    /// holds no keys.
+    fn agent_lines(&self) -> Vec<String> {
         let mut command = Command::new(&self.ssh_add);
         command.arg("-L").stdin(Stdio::null()).stderr(Stdio::null());
         if let Some(agent) = &self.agent {
@@ -267,8 +273,32 @@ impl Lookup {
         }
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter_map(parse)
+            .map(str::to_owned)
             .collect()
+    }
+
+    /// The agent's keys. Empty if there's no agent, or it holds none.
+    fn agent_keys(&self) -> Vec<PublicKey> {
+        self.agent_lines()
+            .iter()
+            .filter_map(|line| parse(line))
+            .collect()
+    }
+
+    /// The agent's keys and how many others it holds that butter can't
+    /// read, certificates aside, so one of those is never mistaken for
+    /// there being only one key.
+    fn agent_keys_and_unread(&self) -> (Vec<PublicKey>, usize) {
+        let mut keys = Vec::new();
+        let mut unread = 0;
+        for line in self.agent_lines() {
+            match parse(&line) {
+                Some(key) => keys.push(key),
+                None if line.contains("-cert-v01@openssh.com") => {}
+                None => unread += 1,
+            }
+        }
+        (keys, unread)
     }
 
     fn in_agent(&self, public: &PublicKey) -> bool {
@@ -332,14 +362,14 @@ impl Lookup {
         let default = std::fs::read_to_string(&public_path)
             .ok()
             .and_then(|text| parse(&text));
-        let mut keys = self.agent_keys();
+        let (mut keys, unread) = self.agent_keys_and_unread();
         if let Some(public) = &default
             && keys.iter().any(|key| same_key(key, public))
         {
             return Ok((public.clone(), Key::InAgent));
         }
-        match keys.len() {
-            1 => Ok((keys.remove(0), Key::InAgent)),
+        match keys.len() + unread {
+            1 if unread == 0 => Ok((keys.remove(0), Key::InAgent)),
             0 => match default {
                 Some(public) if private_path.is_file() => Ok((public, Key::File(private_path))),
                 _ => bail!(
@@ -348,13 +378,18 @@ impl Lookup {
                     self.agent_shown()
                 ),
             },
-            _ => bail!(
-                "the SSH agent{} has several keys; say which to sign in with in your butter \
-                 config, such as `[sync]` `key = \"{}\"`. {}",
-                self.agent_shown(),
-                fingerprint(&keys[0]),
-                self.agent_listing()
-            ),
+            _ => {
+                let example = keys
+                    .first()
+                    .map(fingerprint)
+                    .unwrap_or_else(|| "SHA256:...".to_owned());
+                bail!(
+                    "the SSH agent{} has keys butter can't choose between; say which to sign \
+                     in with in your butter config, such as `[sync]` `key = \"{example}\"`. {}",
+                    self.agent_shown(),
+                    self.agent_listing()
+                )
+            }
         }
     }
 
@@ -527,7 +562,7 @@ mod tests {
         // With several, it asks which rather than taking the file.
         let several = agent_with(dir.path(), &[(OTHER, "work"), (THIRD, "x")]);
         let error = resolve(dir.path(), None, several).unwrap_err().to_string();
-        assert!(error.contains("several keys"), "{error}");
+        assert!(error.contains("can't choose between"), "{error}");
         assert!(
             error.contains(&format!("key = \"{OTHER_PRINT}\"")),
             "{error}"
@@ -536,6 +571,17 @@ mod tests {
         // With none, the file.
         let signer = resolve(dir.path(), None, agent_with(dir.path(), &[])).unwrap();
         assert_eq!(signer.key, Key::File(ssh.join("id_ed25519")));
+    }
+
+    #[test]
+    fn a_key_butter_cant_read_is_never_mistaken_for_there_being_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_with(dir.path(), &[(OTHER, "a"), ("ssh-unknown AAAAAAAA", "b")]);
+        let error = resolve(dir.path(), None, agent).unwrap_err().to_string();
+        assert!(error.contains("can't choose between"), "{error}");
+        let agent = agent_with(dir.path(), &[("ssh-unknown AAAAAAAA", "b")]);
+        let error = resolve(dir.path(), None, agent).unwrap_err().to_string();
+        assert!(error.contains("key = \"SHA256:...\""), "{error}");
     }
 
     #[test]

@@ -430,7 +430,7 @@ pub(crate) fn connect<'a>(
     let mut client = Client::new(https, base);
     if sign_in {
         let signer = crate::ssh::Signer::for_remote(repo, config.key.as_deref())?;
-        let public = signer.public_key().to_owned();
+        let public = signer.public_key();
         let origin = client.base.origin.clone();
         let first = std::cell::Cell::new(true);
         client.keep_signed_in(
