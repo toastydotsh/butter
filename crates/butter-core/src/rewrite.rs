@@ -194,6 +194,8 @@ pub struct Rewritten {
     pub deleted_bookmarks: Vec<String>,
     /// Commits nothing is built on now, which become heads.
     tips: Vec<ObjectId>,
+    /// Commits new ones are built on, which stop being heads.
+    built_on: HashSet<ObjectId>,
 }
 
 impl Rewritten {
@@ -582,6 +584,7 @@ pub fn execute_in(
             out.tips.push(parent);
         }
     }
+    out.built_on = built_on;
     let view = repo.view();
     out.deleted_bookmarks = view
         .bookmarks
@@ -624,6 +627,10 @@ pub fn apply(view: &mut butter_store::View, rewritten: &Rewritten, workspace: &s
             entry.commit = new;
         }
     }
+    // Snapshots take a working copy that's a head to have no descendants,
+    // so a commit something new is built on, as a rebase's destination,
+    // stops being one.
+    view.heads.retain(|head| !rewritten.built_on.contains(head));
     view.heads.extend(rewritten.tips.iter().copied());
 }
 

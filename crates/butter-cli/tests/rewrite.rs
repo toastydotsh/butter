@@ -415,3 +415,25 @@ fn absorb_leaves_another_workspaces_commit_alone() {
         "{error}"
     );
 }
+
+#[test]
+fn rebasing_onto_the_working_copy_carries_the_moved_commits_along_after() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "a\n");
+    repo.butter(&["describe", "-m", "a"]);
+    repo.butter(&["new"]);
+    repo.write("b.txt", "b\n");
+    repo.butter(&["describe", "-m", "b"]);
+    let b = change(&repo, "@");
+    repo.butter(&["new", "-r", "@-"]);
+    repo.write("w.txt", "w\n");
+    repo.butter(&["describe", "-m", "w"]);
+    repo.butter(&["rebase", "-s", &b, "-d", "@"]);
+    repo.write("w.txt", "w2\n");
+    repo.butter(&["status"]);
+    assert_eq!(file_in(&repo, &b, "w.txt").as_deref(), Some("w2\n"));
+    assert_eq!(
+        commit(&repo, &b).parents,
+        [resolve(&repo.open(), "@").unwrap()]
+    );
+}
