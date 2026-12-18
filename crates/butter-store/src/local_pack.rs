@@ -397,6 +397,10 @@ pub(crate) fn slice<'a>(chunk: &'a [u8], location: &Location) -> io::Result<&'a 
         .ok_or_else(|| other("a pack index points outside its chunk"))
 }
 
+/// How much of a pack is written between starting what's there on its way
+/// to the disk.
+const FLUSH_EVERY: u64 = 16 << 20;
+
 /// A chunk waiting to be compressed: its objects' IDs and bodies, and how
 /// many bytes they come to with a kind byte each. The thread that
 /// compresses the chunk also puts it together, so adding an object copies
@@ -408,6 +412,9 @@ struct OpenChunk {
 }
 
 struct Shared {
+    /// Another handle on the pack's file, for starting what was written
+    /// on its way to the disk while more is written.
+    flushing: File,
     file: Mutex<(File, u64)>,
     entries: Mutex<Vec<(ObjectId, Location)>>,
     error: Mutex<Option<io::Error>>,
@@ -442,6 +449,12 @@ impl Shared {
                 file.1 += compressed.len() as u64;
                 offset
             };
+            // A large pack's last sync would otherwise wait for all of it
+            // to be written out, after the download that filled it is over.
+            let end = chunk_offset + compressed.len() as u64;
+            if chunk_offset / FLUSH_EVERY != end / FLUSH_EVERY {
+                let _ = self.flushing.sync_data();
+            }
             let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
             entries.extend(objects.into_iter().map(|(id, offset, len)| {
                 (
@@ -485,6 +498,7 @@ impl PackWriter {
             .open(&pack_path)?;
         file.write_all(PACK_MAGIC)?;
         let shared = Arc::new(Shared {
+            flushing: file.try_clone()?,
             file: Mutex::new((file, PACK_MAGIC.len() as u64)),
             entries: Mutex::new(Vec::new()),
             error: Mutex::new(None),
