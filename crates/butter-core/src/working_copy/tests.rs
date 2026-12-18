@@ -642,9 +642,11 @@ fn snapshot_without_saving_the_state(repo: &mut Repo) {
     .unwrap();
     let commit_id = repo.working_copy_commit_id().unwrap();
     let editor = timeline::person(repo);
-    let (operation, _, _) =
-        record_tree(repo, commit_id, scan.tree_id, Recording::edits_by(editor)).unwrap();
-    assert!(operation.is_some(), "the snapshot recorded an operation");
+    let recorded = record_tree(repo, commit_id, scan.tree_id, Recording::edits_by(editor)).unwrap();
+    assert!(
+        recorded.operation.is_some(),
+        "the snapshot recorded an operation"
+    );
 }
 
 #[test]

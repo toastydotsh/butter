@@ -29,6 +29,10 @@ pub struct Snapshot {
     /// Whether a filesystem watcher answered, so the snapshot could skip
     /// what it said didn't change.
     pub watched: bool,
+    /// Descendants of the working-copy commit that stayed on its earlier
+    /// version, because rebasing them onto the new one conflicted, and the
+    /// paths that did.
+    pub left_behind: Vec<(ObjectId, Vec<Vec<u8>>)>,
 }
 
 /// Events to record in the working-copy change's timeline along with a
@@ -161,8 +165,8 @@ fn snapshot_watched(
         )?
     };
     let commit_id = index.commit_id;
-    let (operation, new_commit_id, events) =
-        record_tree(repo, commit_id, changes.tree_id, recording)?;
+    let recorded = record_tree(repo, commit_id, changes.tree_id, recording)?;
+    let new_commit_id = recorded.commit_id;
     if !changes.files.is_empty() || new_commit_id != commit_id {
         index.save(
             repo.workspace_dir(),
@@ -173,10 +177,11 @@ fn snapshot_watched(
         )?;
     }
     Ok(Snapshot {
-        operation,
+        operation: recorded.operation,
         skipped: changes.skipped,
-        timeline_error: record_events(repo, &events),
+        timeline_error: record_events(repo, &recorded.events),
         watched: false,
+        left_behind: recorded.left_behind,
     })
 }
 
@@ -392,11 +397,13 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
             skipped: scan.skipped,
             timeline_error: record_events(repo, &events),
             watched: false,
+            left_behind: Vec::new(),
         });
     }
 
+    let recorded = record_tree(repo, commit_id, scan.tree_id, recording)?;
     let (operation, new_commit_id, mut events) =
-        record_tree(repo, commit_id, scan.tree_id, recording)?;
+        (recorded.operation, recorded.commit_id, recorded.events);
     if let Some(edit) = lost_edit {
         events.insert(0, edit);
     }
@@ -420,6 +427,7 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
         skipped: scan.skipped,
         timeline_error: record_events(repo, &events),
         watched: false,
+        left_behind: recorded.left_behind,
     })
 }
 
@@ -428,12 +436,21 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
 /// the workspace and its bookmarks in one operation. Returns the operation,
 /// the commit now checked out, and the events to record, with the edit
 /// among them.
+/// What [`record_tree`] recorded.
+struct Recorded {
+    operation: Option<ObjectId>,
+    /// The working-copy commit now.
+    commit_id: ObjectId,
+    events: Vec<Event>,
+    left_behind: Vec<(ObjectId, Vec<Vec<u8>>)>,
+}
+
 fn record_tree(
     repo: &mut Repo,
     commit_id: ObjectId,
     tree_id: ObjectId,
     recording: Recording,
-) -> Result<(Option<ObjectId>, ObjectId, Vec<Event>)> {
+) -> Result<Recorded> {
     let commit = repo.read_commit(&commit_id)?;
     if tree_id == commit.tree {
         let events = recording
@@ -441,7 +458,12 @@ fn record_tree(
             .into_iter()
             .chain(recording.after_edit)
             .collect();
-        return Ok((None, commit_id, events));
+        return Ok(Recorded {
+            operation: None,
+            commit_id,
+            events,
+            left_behind: Vec::new(),
+        });
     }
     let edit = timeline::edit_event(recording.editor, commit.tree, tree_id);
     let rewritten = Commit {
@@ -451,18 +473,49 @@ fn record_tree(
     };
     let new_commit_id = repo.store().write(&rewritten)?;
     let workspace = repo.workspace_name().to_owned();
-    let operation = repo.transact(SNAPSHOT_OPERATION, None, |view| {
-        // A snapshot rewrites the same change, so its bookmarks follow.
-        view.move_bookmarks(&commit_id, &new_commit_id);
-        move_workspace(view, &workspace, commit_id, new_commit_id)
+    // A working copy that isn't a head has descendants, as after `butter
+    // edit`, which follow it. Heads have none, so the usual snapshot needn't
+    // look.
+    let descendants = if repo.view().heads.contains(&commit_id) {
+        None
+    } else {
+        let mut plan = crate::rewrite::Plan::default();
+        plan.replaced.insert(commit_id, new_commit_id);
+        Some(crate::rewrite::execute(
+            repo,
+            &plan,
+            crate::rewrite::OnConflict::Leave,
+        )?)
+    };
+    let operation = repo.transact(SNAPSHOT_OPERATION, None, |view| match &descendants {
+        None => {
+            // A snapshot rewrites the same change, so its bookmarks follow.
+            view.move_bookmarks(&commit_id, &new_commit_id);
+            move_workspace(view, &workspace, commit_id, new_commit_id)
+        }
+        Some(rewritten) => {
+            if view.workspaces.get(&workspace).map(|entry| entry.commit) != Some(commit_id) {
+                return Err(Error::WorkspaceChanged(workspace.clone()));
+            }
+            crate::rewrite::apply(view, rewritten, &workspace);
+            Ok(())
+        }
     })?;
+    let left_behind = descendants
+        .map(|rewritten| rewritten.left)
+        .unwrap_or_default();
     let events = recording
         .before_edit
         .into_iter()
         .chain([edit])
         .chain(recording.after_edit)
         .collect();
-    Ok((Some(operation), new_commit_id, events))
+    Ok(Recorded {
+        operation: Some(operation),
+        commit_id: new_commit_id,
+        events,
+        left_behind,
+    })
 }
 
 /// Records `events` in the working-copy change's timeline, if there are any,

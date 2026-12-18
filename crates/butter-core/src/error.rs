@@ -40,6 +40,18 @@ pub enum Error {
     #[error("commit is the working copy of workspace {0:?}; only that workspace can change it")]
     OtherWorkspace(String),
     #[error(
+        "rewriting {change} would conflict in {paths}; butter can't record conflicts yet, \
+         so nothing changed"
+    )]
+    Conflict { change: String, paths: String },
+    #[error(
+        "commit {0} is published, since a remote's bookmark is on it or a descendant; \
+         rewriting it would leave the host's copy behind. Pass `--ignore-immutable` to anyway"
+    )]
+    Immutable(String),
+    #[error("{0}")]
+    CantRewrite(String),
+    #[error(
         "{0:?} isn't a valid workspace name; use up to 64 letters, digits, `.`, `_`, \
          and `-`, not starting with `.` or `-`"
     )]

@@ -177,10 +177,19 @@ pub(crate) fn check_reused(repo: &Repo, reused: &[ObjectId]) -> Result<()> {
 /// operation lock, so no removal comes between the check and the operation;
 /// a removal's error is [`explain`]ed after.
 pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -> Result<()> {
+    check_checkouts_in(&Store::open(&repo_dir.join("store")), repo_dir, moves)
+}
+
+/// Like [`check_checkouts`], reading trees through `store`, which sees
+/// objects it wrote that aren't flushed yet.
+pub(crate) fn check_checkouts_in(
+    store: &Store,
+    repo_dir: &Path,
+    moves: &[(ObjectId, ObjectId)],
+) -> Result<()> {
     let recorded = recorded(repo_dir)?;
-    let store = Store::open(&repo_dir.join("store"));
     for (from, to) in moves {
-        for change in crate::diff::diff_trees(&store, from, to)? {
+        for change in crate::diff::diff_trees(store, from, to)? {
             let Some(entry) = change.after else {
                 continue;
             };
@@ -188,7 +197,7 @@ pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -
                 // Damaged contents are found now, and dropped for a fetch
                 // to replace, rather than partway through a checkout
                 // already recorded.
-                if !large_is_intact(&store, &entry.id)? {
+                if !large_is_intact(store, &entry.id)? {
                     // One a reviewer removed is explained as such.
                     if recorded.contains(&entry.id) {
                         return Err(StoreError::NotFound(entry.id).into());
