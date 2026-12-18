@@ -741,6 +741,10 @@ descendants, which nothing depends on, since sync uses bookmarks.
   changes nothing; deleting it makes `op log`, deep undo, `verify`, and
   `butter gc` fail at the missing parent. Write the oldest operation `op log`
   showed back into it to recover.
+- Anything that can write `.butter` can mark a collection as stopped
+  partway, which stops every command from recording until someone runs
+  `butter gc`. It loses nothing, and the same access could break the
+  repository other ways.
 - `butter gc` refuses when a workspace the view lists can't be read, such as
   one on a disk that isn't mounted, since only its files say what it still
   needs; forget the workspace or bring it back. Its live set takes about
