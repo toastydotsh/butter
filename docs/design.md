@@ -107,15 +107,26 @@ up to `max_mib`, 4 GiB by default, are large files, as are paths matching
 `[large_files]`, which the project's `.butter.toml` can set;
 `threshold_mib = 0` turns off the size rule. A change to `.butter.toml`
 makes the next snapshot look at every file again. A tree's entry for one has
-its own kind, and the blob ID its contents would have, and the contents
-are in the store's `large/` directory. A push uploads the ones the host
-lacks before it sends anything else, and `butter clone` downloads the ones
-it checks out. A checkout that needs one that isn't here stops before
+its own kind, the blob ID its contents would have, their size, and their
+SHA-256, so a client knows what a download costs before it starts and a
+large file converts to a Git LFS pointer without its contents. Both hashes
+come from the one read that stores the file. The contents are in the
+store's `large/` directory, beside a record of their size, SHA-256, and
+the file's inode and times, so a file butter stored and nothing touched
+since isn't read again before a checkout. A push uploads the ones the host
+lacks before it sends anything else, uploading again, once, any the host
+says it dropped by the time of the push, and `butter clone` downloads the
+ones it checks out, refusing before it starts if they'd come to more than
+`[sync] max_fetch_gib`. A checkout that needs one that isn't here stops before
 changing anything, and `butter large fetch [-r REV]` downloads them;
-`butter large list` says which are here. `butter diff` says a large file
-changed without comparing it, and `butter verify` checks the large files
-that are here, but not having one isn't damage. Garbage collection keeps
-the ones the kept history refers to.
+`butter large list` says how large each is and which are here. `butter
+diff` says a large file changed, with its sizes, without comparing it, and
+`butter verify` reads every large file that's here and checks its ID, size,
+and SHA-256, but not having one isn't damage. Garbage collection keeps the
+ones the kept history refers to, and `butter remove-file` removes one a
+timeline left like any other file. Every transfer with a host must keep up
+8 KiB/s over each minute, so a host that sends a byte at a time can't hold
+a download open.
 
 ### Ignored files
 
@@ -748,17 +759,12 @@ descendants, which nothing depends on, since sync uses bookmarks.
   anything that can write `.butter` can delete a release and make another
   of that name; only a host keeps releases from changing.
 - Large files of up to 1 MiB are scanned for secrets like other leftover
-  files; larger ones count as unscanned. `butter remove-file` can't remove
-  a large file. A large file is downloaded whole, within `[sync]
-  max_fetch_gib`, before it's checked against its ID, and a host that sends
-  slowly can hold a download open. A push doesn't upload a large file again
-  if the host drops it between its check and the push; the push fails, and
-  running it again uploads it.
-- Converting large files to Git LFS pointers needs their SHA-256 and size,
-  which butter doesn't record yet.
-- Undo, redo, and `new -r` read every large file they'd check out before
-  recording anything, so a damaged one is found, dropped, and fetched
-  again; that reads those files twice.
+  files; larger ones count as unscanned, as other leftover files over 1 MiB
+  do.
+- A large file's record, which lets butter skip reading it again, guards
+  against accidents, not tampering: whatever can write `.butter` can write
+  a record that vouches for changed contents. Checkout still hashes what it
+  writes, and `butter verify` reads every large file.
 - `butter remove-file` deletes a file's contents but not its name, which
   stays in the timeline's trees. Contents a pushed or otherwise visible
   commit holds can't be removed, here or on a host; that needs rewriting

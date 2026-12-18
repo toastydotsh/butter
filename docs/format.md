@@ -52,12 +52,26 @@ count times:
                 5 large file, 6 large executable file
   name: bytes
   id: 32 bytes
+  for kinds 5 and 6 only:
+    size: varint      the contents' length in bytes
+    sha256: 32 bytes  SHA-256 of the contents
 ```
 
 A large file's contents aren't a blob in the store: they're kept apart,
 uncompressed, and never in a pack. Its entry's ID is the blob ID its
 contents would have, so contents are checked by hashing them as a blob's
-body. `spec/vectors/large-files.json` has an example.
+body. The size lets a client know what a download costs before it starts,
+and the SHA-256, of the contents alone, is what Git LFS names a file by, so
+a large file converts to a Git LFS pointer without its contents. A reader
+checks all three against contents it receives.
+`spec/vectors/large-files.json` has an example.
+
+In the store, each large file's contents are at `large/xx/rest`, named like
+objects, beside a record `large/xx/rest.meta` holding their size, SHA-256,
+and the file's device, inode, ctime, and mtime when they were written. While
+those still match, the contents are as they were checked, and aren't read
+again to make an entry or before a checkout. The record is a cache: without
+one that matches, the contents are read, checked, and recorded again.
 
 A path through a commit's trees, from its root tree to a file, has at most
 128 components; readers reject history with a deeper path.
