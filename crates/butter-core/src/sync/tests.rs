@@ -417,6 +417,54 @@ fn a_push_uploads_the_large_files_the_host_lacks_and_never_packs_them() {
 }
 
 #[test]
+fn a_push_uploads_again_a_large_file_the_host_dropped_and_tries_once_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _, large) = repo_with_large(dir.path(), b"large contents");
+    let dropped = json!({"error": {
+        "code": "missing_objects",
+        "message": "objects are missing",
+        "missing": [large.to_hex()],
+    }});
+    let script = Script::default()
+        .json(200, info())
+        .json(200, info_with(&["large-files"]))
+        .json(200, json!({"missing": []}))
+        .json(409, dropped.clone())
+        .json(200, json!({}))
+        .echo_push();
+    let client = Client::new(&script, base());
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    let requests = script.requests.borrow();
+    let puts = requests.iter().filter(|r| r.method == "PUT").count();
+    let pushes = requests.iter().filter(|r| r.url.ends_with("/push")).count();
+    assert_eq!((puts, pushes), (1, 2));
+    drop(requests);
+
+    // Only once: a host that still says it's missing fails the push.
+    let other_dir = tempfile::tempdir().unwrap();
+    let (mut repo, _, _) = repo_with_large(other_dir.path(), b"other contents");
+    let other = ObjectId::hash(ObjectKind::Blob, b"other contents");
+    let dropped = json!({"error": {
+        "code": "missing_objects",
+        "message": "objects are missing",
+        "missing": [other.to_hex()],
+    }});
+    let script = Script::default()
+        .json(200, info())
+        .json(200, info_with(&["large-files"]))
+        .json(200, json!({"missing": []}))
+        .json(409, dropped.clone())
+        .json(200, json!({}))
+        .json(409, dropped);
+    let client = Client::new(&script, base());
+    let error = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(
+        matches!(error, crate::Error::Host { status: 409, .. }),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_clone_downloads_the_large_files_it_checks_out() {
     let source_dir = tempfile::tempdir().unwrap();
     let (source, main, large) = repo_with_large(source_dir.path(), b"large contents");
@@ -440,11 +488,13 @@ fn a_clone_downloads_the_large_files_it_checks_out() {
 
     let mut download = |repo: &Repo, commit: &ObjectId| {
         let tree = repo.read_commit(commit)?.tree;
-        let missing: Vec<ObjectId> = crate::large::in_tree(repo, &tree, true)?
-            .into_iter()
-            .map(|file| file.id)
-            .collect();
-        assert_eq!(missing, [large]);
+        let missing = crate::large::in_tree(repo, &tree, true)?;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, large);
+        assert_eq!(
+            missing[0].meta,
+            butter_store::hash_large(b"large contents").1
+        );
         super::large::download(repo, &client, &missing).map(|_| ())
     };
     super::clone::finish(
@@ -462,51 +512,73 @@ fn a_clone_downloads_the_large_files_it_checks_out() {
     );
 }
 
+/// The large file `path` holding `contents`, as a tree names it.
+fn large_file(path: &str, contents: &[u8]) -> crate::large::LargeFile {
+    let (id, meta) = butter_store::hash_large(contents);
+    crate::large::LargeFile {
+        path: path.as_bytes().to_vec(),
+        id,
+        meta,
+    }
+}
+
+fn sends(contents: &[u8]) -> Script {
+    Script::default()
+        .json(200, info_with(&["large-files"]))
+        .raw(200, "application/octet-stream", contents.to_vec(), false)
+}
+
 #[test]
-fn downloaded_large_files_must_match_their_id() {
+fn downloaded_large_files_must_match_their_entry() {
     let dir = tempfile::tempdir().unwrap();
     let repo = init_with_origin(dir.path(), None);
-    let wanted = ObjectId::hash(ObjectKind::Blob, b"the real thing");
-    let script = Script::default()
-        .json(200, info_with(&["large-files"]))
-        .raw(
-            200,
-            "application/octet-stream",
-            b"something else".to_vec(),
-            false,
-        );
+    let wanted = large_file("video.bin", b"the real thing");
+
+    let script = sends(b"something else");
     let client = Client::new(&script, base());
-    let error = super::large::download(&repo, &client, &[wanted]).unwrap_err();
-    assert!(error.to_string().contains("aren't it"), "{error}");
+    let error = super::large::download(&repo, &client, std::slice::from_ref(&wanted)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("video.bin with contents that aren't it"),
+        "{error}"
+    );
     assert!(repo.store().list_large().unwrap().is_empty());
 
     // Sent another large file that's here already: it stays.
-    let mine = repo.store().write_large_from(&b"already mine"[..]).unwrap();
-    let script = Script::default()
-        .json(200, info_with(&["large-files"]))
-        .raw(
-            200,
-            "application/octet-stream",
-            b"already mine".to_vec(),
-            false,
-        );
+    let (mine, _) = repo.store().write_large_from(&b"already mine"[..]).unwrap();
+    let script = sends(b"already mine");
     let client = Client::new(&script, base());
-    assert!(super::large::download(&repo, &client, &[wanted]).is_err());
+    assert!(super::large::download(&repo, &client, std::slice::from_ref(&wanted)).is_err());
     assert!(repo.store().contains_large(&mine));
-    assert!(!repo.store().contains_large(&wanted));
+    assert!(!repo.store().contains_large(&wanted.id));
 
-    let script = Script::default()
-        .json(200, info_with(&["large-files"]))
-        .raw(
-            200,
-            "application/octet-stream",
-            b"the real thing".to_vec(),
-            false,
-        );
+    // The right contents, but an entry whose SHA-256 isn't theirs.
+    let mut lying = wanted.clone();
+    lying.meta.sha256[0] ^= 1;
+    let script = sends(b"the real thing");
     let client = Client::new(&script, base());
-    let bytes = super::large::download(&repo, &client, &[wanted]).unwrap();
+    assert!(super::large::download(&repo, &client, &[lying]).is_err());
+    assert!(!repo.store().contains_large(&wanted.id));
+
+    let script = sends(b"the real thing");
+    let client = Client::new(&script, base());
+    let bytes = super::large::download(&repo, &client, std::slice::from_ref(&wanted)).unwrap();
     assert_eq!(bytes, 14);
-    assert!(repo.store().contains_large(&wanted));
+    assert_eq!(repo.store().large_meta(&wanted.id).unwrap(), wanted.meta);
+}
+
+#[test]
+fn a_download_past_the_budget_asks_for_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_with_origin(dir.path(), None);
+    let mut huge = large_file("disk.img", b"pretend");
+    huge.meta.size = 64 << 30;
+    let script = Script::default();
+    let client = Client::new(&script, base());
+    let error = super::large::download(&repo, &client, &[huge]).unwrap_err();
+    assert!(error.to_string().contains("max_fetch_gib"), "{error}");
+    assert!(script.requests.borrow().is_empty());
 }
 
 #[test]

@@ -43,16 +43,17 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
                 } else {
                     "not here"
                 };
-                println!("{}  {here}", ui::printable_path(&file.path));
+                println!(
+                    "{}  {}  {here}",
+                    ui::printable_path(&file.path),
+                    ui::bytes(file.meta.size)
+                );
             }
         }
         Command::Fetch { revision, remote } => {
             let repo = ui::open_repo_to_read(global)?;
             let tree = repo.read_commit(&resolve(&repo, &revision)?)?.tree;
-            let missing: Vec<_> = in_tree(&repo, &tree, true)?
-                .into_iter()
-                .map(|file| file.id)
-                .collect();
+            let missing = in_tree(&repo, &tree, true)?;
             if missing.is_empty() {
                 println!("Every large file is here.");
                 return Ok(());
@@ -60,8 +61,11 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             let https = https_for(&repo, &remote)?;
             let client = connect_for_reading(&repo, &remote, &https)?;
             let bytes = butter_core::sync::large::download(&repo, &client, &missing)?;
-            let mib = bytes as f64 / (1024.0 * 1024.0);
-            println!("Downloaded {} large files ({mib:.1} MiB).", missing.len());
+            println!(
+                "Downloaded {} large files ({}).",
+                missing.len(),
+                ui::bytes(bytes)
+            );
         }
     }
     Ok(())

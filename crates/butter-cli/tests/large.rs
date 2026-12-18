@@ -59,7 +59,7 @@ fn files_over_the_threshold_or_matching_a_pattern_are_large_files() {
     let diff = repo.butter(&["diff"]);
     assert!(diff.contains("new large file"), "{diff}");
     let list = repo.butter(&["large", "list"]);
-    assert!(list.contains("video.bin  here"), "{list}");
+    assert!(list.contains("video.bin  2.0 MiB  here"), "{list}");
 }
 
 #[test]
@@ -128,7 +128,8 @@ fn verify_checks_large_files_and_gc_deletes_unneeded_ones() {
         .open()
         .store()
         .write_large_from(&b"nobody's"[..])
-        .unwrap();
+        .unwrap()
+        .0;
     assert!(large_path(&repo, &orphan).is_file());
     repo.butter(&["gc"]);
     assert!(!large_path(&repo, &orphan).exists());

@@ -254,6 +254,41 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
     repo.while_unlocked(|repo| push_unlocked(repo, remote, client, names))
 }
 
+/// Runs `send` and, if the host says it lacks some of `large`, the large
+/// files this push needs, such as uploads it dropped since it was asked
+/// about them, uploads those again and runs `send` once more.
+fn retry_for_large<T>(
+    repo: &Repo,
+    client: &Client,
+    large: &HashSet<ObjectId>,
+    mut send: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let missing_large = |err: &Error| -> Option<Vec<ObjectId>> {
+        let Error::Host { code, missing, .. } = err else {
+            return None;
+        };
+        if code != "missing_objects" || missing.is_empty() {
+            return None;
+        }
+        missing
+            .iter()
+            .map(|hex| ObjectId::from_hex(hex).filter(|id| large.contains(id)))
+            .collect()
+    };
+    match send() {
+        Err(err) => match missing_large(&err) {
+            Some(ids) => {
+                for id in &ids {
+                    super::large::upload(repo, client, id)?;
+                }
+                send()
+            }
+            None => Err(err),
+        },
+        sent => sent,
+    }
+}
+
 fn push_unlocked(
     repo: &mut Repo,
     remote: &str,
@@ -309,7 +344,9 @@ fn push_unlocked(
     let commits = commits_to_send(repo, &new_targets, &known_commits)?;
     let parts = plan_parts(repo, &commits, &known_objects)?;
     // The host needs them before it accepts a push that refers to them.
-    super::large::upload_for(repo, client, &commits, &known_objects)?;
+    let large = super::large::large_files_in(repo, &commits, &known_objects)?;
+    super::large::upload_for(repo, client, &large)?;
+    let large: HashSet<ObjectId> = large.into_iter().map(|(id, _)| id).collect();
 
     // Reviews and timelines for every pushed commit, every bookmark target
     // even if already pushed, so a push can deliver just those, and ones
@@ -384,29 +421,33 @@ fn push_unlocked(
                 .iter()
                 .map(|(name, id)| (name.clone(), None, Some(*id)))
                 .collect();
-            let (objects, ..) = send_pack(
-                repo,
-                remote,
-                client,
-                &limits,
-                &part_updates,
-                &parts_of(group),
-                &[],
-            )?;
+            let (objects, ..) = retry_for_large(repo, client, &large, || {
+                send_pack(
+                    repo,
+                    remote,
+                    client,
+                    &limits,
+                    &part_updates,
+                    &parts_of(group),
+                    &[],
+                )
+            })?;
             // Only uploads the host confirmed are deleted on failure: a
             // delete naming one it never made would be refused whole.
             uploads.extend(held);
             pushed.objects += objects;
         }
-        let (objects, reviews, segments, answered) = send_pack(
-            repo,
-            remote,
-            client,
-            &limits,
-            &updates,
-            &parts_of(&plan.last),
-            &extras_of(&plan.with_last),
-        )?;
+        let (objects, reviews, segments, answered) = retry_for_large(repo, client, &large, || {
+            send_pack(
+                repo,
+                remote,
+                client,
+                &limits,
+                &updates,
+                &parts_of(&plan.last),
+                &extras_of(&plan.with_last),
+            )
+        })?;
         pushed.objects += objects;
         pushed.reviews += reviews;
         pushed.segments += segments;
@@ -1225,6 +1266,7 @@ mod tests {
             max_push_bytes,
             max_pack_objects: 10_000_000,
             max_timeline_bytes: 1 << 20,
+            max_large_bytes: None,
         }
     }
 

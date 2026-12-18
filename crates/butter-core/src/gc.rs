@@ -326,6 +326,7 @@ mod tests {
             name: b"file".to_vec(),
             kind: EntryKind::File,
             id: blob,
+            large: None,
         }])
         .unwrap();
         let commit = Commit {

@@ -87,10 +87,10 @@ pub fn verify(repo: &Repo) -> Result<Report> {
                 // here is fine; one that is must match its ID.
                 if seen.insert(entry.id)
                     && store.contains_large(&entry.id)
-                    && let Err(err) = check_large(store, &entry.id)
+                    && let Err(problem) = check_large(store, entry)
                 {
                     problems.push(format!(
-                        "large file {} in tree {tree_id}: {err}",
+                        "large file {} in tree {tree_id}: {problem}",
                         String::from_utf8_lossy(&entry.name)
                     ));
                 }
@@ -127,12 +127,20 @@ pub fn verify(repo: &Repo) -> Result<Report> {
     })
 }
 
-/// Reads a stored large file whole, checking it matches its ID.
-fn check_large(store: &butter_store::Store, id: &ObjectId) -> Result<()> {
+/// Reads a stored large file whole, checking it matches its entry's ID,
+/// size, and SHA-256.
+fn check_large(store: &butter_store::Store, entry: &butter_store::TreeEntry) -> Result<()> {
+    let id = &entry.id;
     let mut contents = store.open_large(id)?;
     std::io::copy(&mut contents, &mut std::io::sink())
         .map_err(crate::error::io_error(format!("reading large file {id}")))?;
-    Ok(contents.finish()?)
+    let meta = contents.finish()?;
+    if entry.large != Some(meta) {
+        return Err(crate::error::Error::Sync(
+            "its entry's size or SHA-256 doesn't match its contents".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

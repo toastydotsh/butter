@@ -30,6 +30,8 @@ pub fn check_path(path: &[u8]) -> Result<()> {
 pub struct FileEntry {
     pub kind: EntryKind,
     pub id: ObjectId,
+    /// A large file's size and SHA-256.
+    pub large: Option<butter_store::LargeMeta>,
 }
 
 /// The file at `path` in a tree, with `/` between components, if there is
@@ -45,7 +47,13 @@ pub fn lookup(store: &Store, tree_id: &ObjectId, path: &[u8]) -> Result<Option<F
         match (entry.kind, parts.peek()) {
             (EntryKind::Tree, Some(_)) => tree_id = entry.id,
             (EntryKind::Tree, None) | (_, Some(_)) => return Ok(None),
-            (kind, None) => return Ok(Some(FileEntry { kind, id: entry.id })),
+            (kind, None) => {
+                return Ok(Some(FileEntry {
+                    kind,
+                    id: entry.id,
+                    large: entry.large,
+                }));
+            }
         }
     }
     Ok(None)
@@ -80,6 +88,7 @@ fn flatten_into(
                 FileEntry {
                     kind: entry.kind,
                     id: entry.id,
+                    large: entry.large,
                 },
             );
         }

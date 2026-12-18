@@ -253,10 +253,7 @@ fn clone_into(dir: &std::path::Path, base: &BaseUrl, bookmark: Option<&str>) -> 
     let fetched = fetch_signing_in(&mut repo, "origin", &https)?;
     let mut get_large = |repo: &Repo, commit: &butter_store::ObjectId| {
         let tree = repo.read_commit(commit)?.tree;
-        let missing: Vec<_> = butter_core::large::in_tree(repo, &tree, true)?
-            .into_iter()
-            .map(|file| file.id)
-            .collect();
+        let missing = butter_core::large::in_tree(repo, &tree, true)?;
         if missing.is_empty() {
             return Ok(());
         }

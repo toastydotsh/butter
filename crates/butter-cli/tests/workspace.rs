@@ -502,6 +502,7 @@ fn unwritable_commit(repo: &TestRepo) -> (butter_store::ObjectId, butter_store::
         name: b"link".to_vec(),
         kind: EntryKind::Symlink,
         id: target,
+        large: None,
     }])
     .unwrap();
     let tree_id = core.store().write(&tree).unwrap();

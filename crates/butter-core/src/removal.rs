@@ -185,10 +185,14 @@ pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -
                 continue;
             };
             if entry.kind.is_large() {
-                // Read whole, so damaged contents are found now, and dropped
-                // for a fetch to replace, rather than partway through a
-                // checkout already recorded.
+                // Damaged contents are found now, and dropped for a fetch
+                // to replace, rather than partway through a checkout
+                // already recorded.
                 if !large_is_intact(&store, &entry.id)? {
+                    // One a reviewer removed is explained as such.
+                    if recorded.contains(&entry.id) {
+                        return Err(StoreError::NotFound(entry.id).into());
+                    }
                     return Err(Error::LargeFileMissing(
                         String::from_utf8_lossy(&change.path).into_owned(),
                     ));
@@ -201,21 +205,14 @@ pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -
     Ok(())
 }
 
-/// Whether a large file is here and its contents match its ID. Contents
-/// that don't match are deleted, so a fetch can replace them; any other
-/// error, such as one reading, leaves them alone and is returned.
+/// Whether a large file is here and its contents match its ID, read only
+/// if they changed since they were stored. Contents that don't match are
+/// deleted, so a fetch can replace them; any other error, such as one
+/// reading, leaves them alone and is returned.
 fn large_is_intact(store: &Store, id: &ObjectId) -> Result<bool> {
-    let mut contents = match store.open_large(id) {
-        Ok(contents) => contents,
-        Err(StoreError::NotFound(_)) => return Ok(false),
-        Err(err) => return Err(err.into()),
-    };
-    std::io::copy(&mut contents, &mut std::io::sink()).map_err(|source| Error::Io {
-        context: format!("reading large file {id}"),
-        source,
-    })?;
-    match contents.finish() {
-        Ok(()) => Ok(true),
+    match store.large_meta(id) {
+        Ok(_) => Ok(true),
+        Err(StoreError::NotFound(_)) => Ok(false),
         Err(StoreError::Corrupt { .. }) => {
             let _ = store.delete_large(id);
             Ok(false)
@@ -330,14 +327,12 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
             .ok_or_else(|| Error::Review(format!("event #{index} has no file {shown}")))?,
     };
     let object = entry.id;
-    if repo.store().contains_large(&object) {
-        return Err(Error::Review(format!(
-            "{shown} in event #{index} is also stored as a large file, which removing \
-             doesn't reach"
-        )));
-    }
+    // The same contents can be stored both ways, if what counts as a large
+    // file changed; removing takes both.
+    let large = repo.store().contains_large(&object);
     match repo.store().kind(&object) {
         Ok(ObjectKind::Blob) => {}
+        Err(StoreError::NotFound(_)) if large => {}
         Ok(_) => {
             return Err(Error::Review(format!(
                 "{shown} in event #{index} doesn't name file contents; the timeline may be damaged"
@@ -363,12 +358,15 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
         )));
     }
     // Damaged contents can still be removed, just not scanned.
-    let contents = repo
-        .store()
-        .read_blob_at_most(&object, MAX_SCANNED_LEN)
-        .ok()
-        .flatten();
-    let size = contents.as_ref().map(|contents| contents.len() as u64);
+    let contents = match repo.store().read_blob_at_most(&object, MAX_SCANNED_LEN) {
+        Ok(Some(contents)) => Some(contents),
+        _ if large => read_large_at_most(repo, &object),
+        _ => None,
+    };
+    let size = entry
+        .large
+        .map(|meta| meta.size)
+        .or(contents.as_ref().map(|contents| contents.len() as u64));
     let rules = contents
         .map(|contents| rules_matching(repo, &contents))
         .unwrap_or_default();
@@ -458,9 +456,15 @@ pub fn remove(repo: &mut Repo, plan: &Plan, signature: &str) -> Result<String> {
             "a visible commit now holds these contents, so they can't be removed".to_owned(),
         ));
     }
-    match repo.store().kind(&removal.object)? {
-        ObjectKind::Blob => {}
-        _ => return Err(Error::Review("that isn't file contents".to_owned())),
+    let blob = match repo.store().kind(&removal.object) {
+        Ok(ObjectKind::Blob) => true,
+        Ok(_) => return Err(Error::Review("that isn't file contents".to_owned())),
+        Err(StoreError::NotFound(_)) => false,
+        Err(err) => return Err(err.into()),
+    };
+    let large = repo.store().contains_large(&removal.object);
+    if !blob && !large {
+        return Err(StoreError::NotFound(removal.object).into());
     }
 
     let dir = removed_dir(repo.repo_dir());
@@ -473,7 +477,12 @@ pub fn remove(repo: &mut Repo, plan: &Plan, signature: &str) -> Result<String> {
     let file = format!("{text}{}\n", signature.trim_end());
     butter_store::durable::write_atomic(&path, file.as_bytes()).map_err(io_error(context()))?;
     butter_store::durable::sync_dir(&dir).map_err(io_error(context()))?;
-    repo.store().remove_blob(&removal.object)?;
+    if blob {
+        repo.store().remove_blob(&removal.object)?;
+    }
+    if large {
+        repo.store().delete_large(&removal.object)?;
+    }
     Ok(reviewer.name)
 }
 

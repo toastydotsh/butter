@@ -64,7 +64,19 @@ fn write_file_diff(out: &mut impl Write, repo: &Repo, change: &Change, path: &st
     if large(&change.before) || large(&change.after) {
         write_kind_change(out, change)?;
         if change.before.map(|entry| entry.id) != change.after.map(|entry| entry.id) {
-            writeln!(out, "Large file {path} differs")?;
+            let size = |entry: &Option<FileEntry>| match entry {
+                Some(FileEntry {
+                    large: Some(meta), ..
+                }) => ui::bytes(meta.size),
+                Some(_) => "a file".to_owned(),
+                None => "nothing".to_owned(),
+            };
+            writeln!(
+                out,
+                "Large file {path} differs: {} before, {} after",
+                size(&change.before),
+                size(&change.after)
+            )?;
         }
         return Ok(());
     }

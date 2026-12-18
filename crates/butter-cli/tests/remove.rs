@@ -284,6 +284,7 @@ fn only_file_contents_can_be_removed() {
         name: b"innocent.txt".to_vec(),
         kind: butter_store::EntryKind::File,
         id: core.op_id(),
+        large: None,
     }])
     .unwrap();
     let tree_id = core.store().write(&tree).unwrap();
@@ -337,4 +338,26 @@ fn a_renamed_file_isnt_a_leftover() {
     std::fs::rename(repo.root.join("draft.env"), repo.root.join("final.env")).unwrap();
     repo.butter(&["status"]);
     assert!(!timeline_warnings(&repo).contains("left"));
+}
+
+#[test]
+fn a_reviewer_removes_a_leftover_large_file() {
+    let repo = TestRepo::new();
+    let key = repo.add_review_key();
+    repo.write(".butter.toml", "[large_files]\npatterns = [\"*.env\"]\n");
+    let event = made_and_deleted(&repo);
+
+    let mut core = repo.open();
+    let plan = removal::plan(&core, &change(&core), event, b"secret.env").unwrap();
+    let object = plan.removal().object;
+    assert!(core.store().contains_large(&object));
+    assert!(!plan.rules.is_empty(), "{:?}", plan.rules);
+    let signature = key.sign_in(removal::NAMESPACE, plan.removal().encode().as_bytes(), true);
+    removal::remove(&mut core, &plan, &signature).unwrap();
+    assert!(!core.store().contains_large(&object));
+    drop(core);
+
+    assert!(!timeline_warnings(&repo).contains("secret.env"));
+    let error = repo.butter_fails(&["undo"]);
+    assert!(error.contains("removed by Test User"), "{error}");
 }

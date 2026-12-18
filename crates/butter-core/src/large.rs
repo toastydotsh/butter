@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use butter_store::{EntryKind, ObjectId, Tree};
+use butter_store::{EntryKind, LargeMeta, ObjectId, Tree};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::config::LargeFilesConfig;
@@ -89,6 +89,7 @@ impl Policy {
 pub struct LargeFile {
     pub path: Vec<u8>,
     pub id: ObjectId,
+    pub meta: LargeMeta,
 }
 
 /// The large files in `tree`, every one, or only the ones not stored here.
@@ -106,11 +107,15 @@ pub fn in_tree(repo: &Repo, tree: &ObjectId, only_missing: bool) -> Result<Vec<L
             path.extend_from_slice(&entry.name);
             if entry.kind == EntryKind::Tree {
                 pending.push((path, entry.id));
-            } else if entry.kind.is_large()
+            } else if let Some(meta) = entry.large
                 && (!only_missing || !repo.store().contains_large(&entry.id))
                 && seen.insert(entry.id)
             {
-                found.push(LargeFile { path, id: entry.id });
+                found.push(LargeFile {
+                    path,
+                    id: entry.id,
+                    meta,
+                });
             }
         }
     }

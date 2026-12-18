@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use butter_core::sync::auth::{self, Statement};
-use butter_store::object::{EntryKind, ObjectKind, StoredObject, TreeEntry};
+use butter_store::object::{EntryKind, LargeMeta, ObjectKind, StoredObject, TreeEntry};
 use butter_store::pack::{self, Limits, PackWriter};
 use butter_store::{
     Actor, Agent, ChangeId, Commit, Event, EventKind, Finding, ObjectId, Signature, Timestamp, Tree,
@@ -73,6 +73,7 @@ fn objects() -> Objects {
         name: b"run.sh".to_vec(),
         kind: EntryKind::Executable,
         id: id_of(ObjectKind::Blob, &script),
+        large: None,
     }])
     .unwrap();
     let tree = Tree::new(vec![
@@ -80,16 +81,19 @@ fn objects() -> Objects {
             name: b"README".to_vec(),
             kind: EntryKind::File,
             id: id_of(ObjectKind::Blob, &readme),
+            large: None,
         },
         TreeEntry {
             name: b"bin".to_vec(),
             kind: EntryKind::Tree,
             id: id_of(ObjectKind::Tree, &subtree.encode()),
+            large: None,
         },
         TreeEntry {
             name: b"link".to_vec(),
             kind: EntryKind::Symlink,
             id: id_of(ObjectKind::Blob, &readme),
+            large: None,
         },
     ])
     .unwrap();
@@ -629,26 +633,50 @@ fn releases_json() {
 fn large_files_json() {
     let video = b"a large file's contents\n".to_vec();
     let tool = b"#!/bin/sh\necho a large executable\n".to_vec();
+    let (tool_id, tool_meta) = butter_store::hash_large(&tool);
+    let (video_id, video_meta) = butter_store::hash_large(&video);
+    // From `sha256sum`, so the vector doesn't rest on butter's hashing alone.
+    assert_eq!(
+        tool_meta.sha256_hex(),
+        "f1d7026f1daa6eed561415b9304bfe12e2168a88a57fae4df7b7825033228fc0"
+    );
+    assert_eq!(
+        video_meta.sha256_hex(),
+        "83456c125b3ce1a207eedf3f80b6d61316cb890fb7f1c1a225cf4b1765d55ed6"
+    );
+    assert_eq!(tool_id, id_of(ObjectKind::Blob, &tool));
     let tree = Tree::new(vec![
         TreeEntry {
             name: b"tool".to_vec(),
             kind: EntryKind::LargeExecutable,
-            id: id_of(ObjectKind::Blob, &tool),
+            id: tool_id,
+            large: Some(tool_meta),
         },
         TreeEntry {
             name: b"video.bin".to_vec(),
             kind: EntryKind::LargeFile,
-            id: id_of(ObjectKind::Blob, &video),
+            id: video_id,
+            large: Some(video_meta),
         },
     ])
     .unwrap();
+    let content = |name: &str, kind: u8, body: &[u8], id: ObjectId, meta: LargeMeta| {
+        json!({
+            "name": name,
+            "kind": kind,
+            "body": hex(body),
+            "id": id.to_hex(),
+            "size": meta.size,
+            "sha256": meta.sha256_hex(),
+        })
+    };
     check(
         "large-files.json",
         json!({
-            "description": "A tree with a large file (kind 5) and a large executable (kind 6). Each entry's ID is the blob ID its contents would have, though the contents are never in a pack: they're uploaded and downloaded apart. A host checks uploaded contents by hashing them the same way.",
+            "description": "A tree with a large file (kind 5) and a large executable (kind 6). Each entry has the blob ID its contents would have, then their size as a varint and their SHA-256, though the contents are never in a pack: they're uploaded and downloaded apart. A host checks uploaded contents by hashing them both ways.",
             "contents": [
-                {"name": "tool", "kind": 6, "body": hex(&tool), "id": id_of(ObjectKind::Blob, &tool).to_hex()},
-                {"name": "video.bin", "kind": 5, "body": hex(&video), "id": id_of(ObjectKind::Blob, &video).to_hex()},
+                content("tool", 6, &tool, tool_id, tool_meta),
+                content("video.bin", 5, &video, video_id, video_meta),
             ],
             "tree": object_vector(ObjectKind::Tree, &tree.encode()),
         }),

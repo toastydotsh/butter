@@ -161,7 +161,7 @@ pub fn scan(
     sort_by_size(policy, root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns.saturating_sub(RACY_WINDOW_NS);
-    let (candidates, relinked) = to_read(found, &previous.files, racy_after);
+    let (candidates, relinked) = to_read(store, found, &previous.files, racy_after);
     let mut updates = store_files(store, root, candidates)?;
     updates.extend(relinked);
 
@@ -338,7 +338,7 @@ pub fn scan_scope(
     sort_by_size(policy, root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns().saturating_sub(RACY_WINDOW_NS);
-    let (candidates, relinked) = to_read(found, &known, racy_after);
+    let (candidates, relinked) = to_read(store, found, &known, racy_after);
     let mut files: BTreeMap<Vec<u8>, Option<FileState>> = BTreeMap::new();
     for path in removed {
         files.insert(path, None);
@@ -436,8 +436,10 @@ type Update = (Vec<u8>, Option<FileState>);
 
 /// Splits `found` into the files to read again, and updated entries for
 /// files that didn't change but whose hard links did, which needn't be
-/// read.
+/// read. A large file whose stored copy is gone is read again, which
+/// stores it again.
 fn to_read(
+    store: &Store,
     found: Vec<Found>,
     known: &BTreeMap<Vec<u8>, FileState>,
     racy_after: i64,
@@ -446,7 +448,10 @@ fn to_read(
     let mut relinked = Vec::new();
     for file in found {
         match known.get(&file.path) {
-            Some(known) if is_unchanged(Some(known), &file, racy_after) => {
+            Some(known)
+                if is_unchanged(Some(known), &file, racy_after)
+                    && (!known.kind.is_large() || store.contains_large(&known.id)) =>
+            {
                 if known.linked != (file.links > 1) {
                     let state = FileState {
                         linked: file.links > 1,
@@ -614,7 +619,7 @@ fn store_contents(store: &Store, path: &Path, kind: EntryKind) -> Result<Option<
     };
     Ok(match contents {
         Contents::Symlink(target) => Some(store.write_blob(target.as_bytes())?),
-        Contents::File(file) if kind.is_large() => Some(store.write_large_from(file)?),
+        Contents::File(file) if kind.is_large() => Some(store.write_large_from(file)?.0),
         Contents::File(file) => Some(store.write_blob_from(file)?),
         Contents::Gone => None,
     })
@@ -880,6 +885,22 @@ struct Dir {
     dirs: BTreeMap<Vec<u8>, Dir>,
 }
 
+/// A file's tree entry. A large file's size and SHA-256 come from the
+/// large store, which has it, since a snapshot stored it or a checkout
+/// wrote it from there.
+fn file_entry(store: &Store, name: Vec<u8>, kind: EntryKind, id: ObjectId) -> Result<TreeEntry> {
+    let large = match kind.is_large() {
+        true => Some(store.large_meta(&id)?),
+        false => None,
+    };
+    Ok(TreeEntry {
+        name,
+        kind,
+        id,
+        large,
+    })
+}
+
 /// Writes the tree for `files`, and a subtree for each directory in it.
 pub fn write_tree(store: &Store, files: &BTreeMap<Vec<u8>, FileState>) -> Result<ObjectId> {
     let mut root = Dir::default();
@@ -888,11 +909,8 @@ pub fn write_tree(store: &Store, files: &BTreeMap<Vec<u8>, FileState>) -> Result
         let mut dir = &mut root;
         while let Some(component) = components.next() {
             if components.peek().is_none() {
-                dir.files.push(TreeEntry {
-                    name: component.to_vec(),
-                    kind: file.kind,
-                    id: file.id,
-                });
+                dir.files
+                    .push(file_entry(store, component.to_vec(), file.kind, file.id)?);
             } else {
                 dir = dir.dirs.entry(component.to_vec()).or_default();
             }
@@ -908,6 +926,7 @@ fn write_dir(store: &Store, dir: Dir) -> Result<ObjectId> {
             name,
             kind: EntryKind::Tree,
             id: write_dir(store, subdir)?,
+            large: None,
         });
     }
     let tree = Tree::new(entries).map_err(|err| Error::Damaged(err.to_string()))?;
@@ -960,14 +979,7 @@ fn update_dir(
                 .push((&path[slash + 1..], *change)),
             None => match change {
                 Some((kind, id)) => {
-                    entries.insert(
-                        path.to_vec(),
-                        TreeEntry {
-                            name: path.to_vec(),
-                            kind: *kind,
-                            id: *id,
-                        },
-                    );
+                    entries.insert(path.to_vec(), file_entry(store, path.to_vec(), *kind, *id)?);
                 }
                 None => {
                     if entries
@@ -993,6 +1005,7 @@ fn update_dir(
                         name: name.to_vec(),
                         kind: EntryKind::Tree,
                         id,
+                        large: None,
                     },
                 );
             }

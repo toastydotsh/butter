@@ -104,6 +104,7 @@ fn diff_entries(
             .map(|entry| FileEntry {
                 kind: entry.kind,
                 id: entry.id,
+                large: entry.large,
             })
     };
 

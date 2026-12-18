@@ -3,7 +3,7 @@
 use std::io;
 use std::time::Duration;
 
-use butter_core::sync::transport::{Body, Request, Response, Transport};
+use butter_core::sync::transport::{Body, MinRate, Request, Response, Transport};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// Sends requests with ureq over rustls, trusting the operating system's
@@ -38,7 +38,8 @@ impl Https {
             .timeout_send_request(Some(Duration::from_secs(60)))
             // A large push can take the host a while to check and store.
             .timeout_recv_response(Some(Duration::from_secs(600)))
-            // A host that stops sending or receiving mid-transfer.
+            // A host that stops sending or receiving mid-transfer; one that
+            // only slows down fails the least rate bodies are held to.
             .timeout_per_read(Some(Duration::from_secs(120)))
             .timeout_per_write(Some(Duration::from_secs(120)))
             .tls_config(tls)
@@ -68,7 +69,7 @@ impl Transport for Https {
             }
             Body::Reader(reader) => {
                 let request = builder
-                    .body(ureq::SendBody::from_owned_reader(reader))
+                    .body(ureq::SendBody::from_owned_reader(MinRate::standard(reader)))
                     .map_err(io::Error::other)?;
                 self.agent.run(request).map_err(to_io)?
             }
@@ -93,7 +94,7 @@ impl Transport for Https {
             status,
             content_type,
             encoded,
-            body: Box::new(response.into_body().into_reader()),
+            body: Box::new(MinRate::standard(response.into_body().into_reader())),
         })
     }
 }

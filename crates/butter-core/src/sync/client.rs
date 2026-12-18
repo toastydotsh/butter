@@ -61,6 +61,9 @@ pub struct Limits {
     pub max_push_bytes: u64,
     pub max_pack_objects: u64,
     pub max_timeline_bytes: u64,
+    /// The largest large file the host accepts, if it says.
+    #[serde(default)]
+    pub max_large_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]

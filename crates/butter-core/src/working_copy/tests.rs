@@ -302,6 +302,7 @@ fn rejects_hostile_trees_that_are_too_deep() {
             name: b"d".to_vec(),
             kind: EntryKind::Tree,
             id: tree_id,
+            large: None,
         }])
         .unwrap();
         tree_id = store.write(&tree).unwrap();
