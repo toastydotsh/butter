@@ -147,6 +147,10 @@ struct PackSet {
     staged: Vec<Arc<Pack>>,
 }
 
+/// The most separately stored objects a fetch lists up front to know what
+/// the store has. Past this it asks about each received object instead.
+const LOOSE_LISTED: usize = 1 << 16;
+
 /// Objects being received, such as from a fetch. They're kept in memory
 /// until there are enough for a pack; fewer are staged as separate files.
 /// Nothing is readable until [`Received::seal`], and nothing is durable
@@ -156,6 +160,10 @@ pub struct Received<'a> {
     /// Whether the store held nothing when receiving began, so no object
     /// can already be there.
     fresh: bool,
+    /// The objects stored as files of their own when receiving began, if
+    /// there were few enough to list. Asking the file system about every
+    /// received object is most of the calls a clone would make.
+    loose: Option<crate::IdSet>,
     pending: Vec<(ObjectId, ObjectKind, Vec<u8>)>,
     pending_bytes: usize,
     seen: crate::IdSet,
@@ -185,10 +193,7 @@ impl Received<'_> {
         if !self.seen.insert(id) {
             return Ok(());
         }
-        if !self.fresh
-            && self.store.contains(&id)
-            && self.store.check(&id).is_ok_and(|found| found == kind)
-        {
+        if self.had(&id) && self.store.check(&id).is_ok_and(|found| found == kind) {
             self.store.note_reused(kind, id);
             return Ok(());
         }
@@ -220,6 +225,21 @@ impl Received<'_> {
     /// Whether the store held nothing when receiving began.
     pub fn into_empty_store(&self) -> bool {
         self.fresh
+    }
+
+    /// Whether the store had `id` when receiving began.
+    pub fn had(&self, id: &ObjectId) -> bool {
+        if self.fresh {
+            return false;
+        }
+        let store = self.store;
+        if store.staged().contains_key(id) || store.contains_listed_pack(id) {
+            return true;
+        }
+        match &self.loose {
+            Some(loose) => loose.contains(id),
+            None => store.object_path(id).exists(),
+        }
     }
 
     /// Finishes receiving: everything added becomes readable, staged for
@@ -361,6 +381,44 @@ impl Store {
         !doomed.is_empty() && doomed.contains(id)
     }
 
+    /// Whether a pack that was listed already holds `id`, without looking
+    /// for packs written since.
+    fn contains_listed_pack(&self, id: &ObjectId) -> bool {
+        if self.is_doomed(id) {
+            return false;
+        }
+        let set = self.pack_set();
+        set.staged
+            .iter()
+            .chain(set.stored.iter())
+            .any(|pack| matches!(pack.find(id), Ok(Some(_))))
+    }
+
+    /// The objects stored as files of their own, or `None` if there are
+    /// more than `most` or they can't be listed.
+    fn list_loose(&self, most: usize) -> Option<crate::IdSet> {
+        let mut found = crate::IdSet::default();
+        for dir in fs::read_dir(&self.objects_dir).ok()? {
+            let dir = dir.ok()?;
+            let prefix = dir.file_name();
+            let Ok(files) = fs::read_dir(dir.path()) else {
+                continue;
+            };
+            for file in files {
+                let name = file.ok()?.file_name();
+                let hex = format!("{}{}", prefix.to_string_lossy(), name.to_string_lossy());
+                // Other names, such as a write's temporary file, aren't objects.
+                if let Some(id) = ObjectId::from_hex(&hex) {
+                    found.insert(id);
+                    if found.len() > most {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(found)
+    }
+
     fn contains_packed(&self, id: &ObjectId) -> bool {
         !self.is_doomed(id) && matches!(self.find_packed(id), Ok(Some(_)))
     }
@@ -386,15 +444,17 @@ impl Store {
 
     /// Starts receiving objects from another machine.
     pub fn receive(&self) -> Received<'_> {
+        let loose = self.list_loose(LOOSE_LISTED);
         let fresh = {
             let mut set = self.pack_set();
             self.refresh_packs(&mut set);
             set.stored.is_empty() && set.staged.is_empty()
         } && self.staged().is_empty()
-            && fs::read_dir(&self.objects_dir).is_ok_and(|mut entries| entries.next().is_none());
+            && loose.as_ref().is_some_and(|loose| loose.is_empty());
         Received {
             store: self,
             fresh,
+            loose,
             pending: Vec::new(),
             pending_bytes: 0,
             seen: crate::IdSet::default(),
@@ -1201,7 +1261,15 @@ impl Store {
                 .and_then(|mut decoder| decoder.read_exact(&mut tag))
                 .map_err(|err| corrupt(format!("can't decompress: {err}")))?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                tag[0] = self.read_packed(id)?.ok_or(StoreError::NotFound(*id))?[0];
+                let found = match self.is_doomed(id) {
+                    true => None,
+                    false => self.find_packed(id)?,
+                };
+                let (pack, location) = found.ok_or(StoreError::NotFound(*id))?;
+                tag[0] = self
+                    .chunks
+                    .kind(&pack, &location)
+                    .map_err(io_error(format!("reading {}", pack.pack_path.display())))?;
             }
             Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
         }

@@ -322,6 +322,7 @@ impl ReadAhead {
         let (sender, blocks) = std::sync::mpsc::sync_channel(Self::AHEAD);
         std::thread::spawn(move || {
             let _downloading = crate::trace::span("fetch: download");
+            let mut downloaded = 0u64;
             loop {
                 let mut block = vec![0u8; Self::BLOCK];
                 let mut filled = 0;
@@ -343,6 +344,10 @@ impl ReadAhead {
                     }
                 }
                 block.truncate(filled);
+                downloaded += filled as u64;
+                if ended {
+                    crate::trace::note("fetch", &format!("{downloaded} bytes"));
+                }
                 // The reader stopped early, such as on a bad pack.
                 if (!block.is_empty() && sender.send(Ok(block)).is_err()) || ended {
                     return;
@@ -421,7 +426,6 @@ pub(crate) fn receive(
     let store = repo.store();
     // Many objects go into one local pack rather than a file each.
     let mut received = store.receive();
-    let fresh = received.into_empty_store();
     // What each object refers to is worked out on the threads that check
     // it; looking those up, which needs the objects before it, is all
     // that's left for this one.
@@ -475,7 +479,7 @@ pub(crate) fn receive(
                         )));
                     }
                 }
-                if !fresh && store.contains(&id) {
+                if received.had(&id) {
                     already_had.push(number);
                 }
                 bytes += body.len() as u64;

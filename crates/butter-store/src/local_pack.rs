@@ -249,6 +249,17 @@ impl Pack {
         size(&self.pack_path) + size(&self.index_path)
     }
 
+    /// The kind byte the chunk at `location` begins with, which is the
+    /// kind of every object in it, from the chunk's first block only.
+    fn chunk_kind(&self, location: &Location) -> io::Result<u8> {
+        // A zstd block is at most 128 KiB compressed.
+        let mut start = vec![0u8; (location.chunk_len as usize).min(160 << 10)];
+        self.pack.read_exact_at(&mut start, location.chunk_offset)?;
+        let mut tag = [0u8; 1];
+        zstd::Decoder::new(start.as_slice())?.read_exact(&mut tag)?;
+        Ok(tag[0])
+    }
+
     fn read_chunk(&self, location: &Location) -> io::Result<Vec<u8>> {
         let mut compressed = vec![0u8; location.chunk_len as usize];
         self.pack
@@ -272,12 +283,36 @@ type Slot = Arc<OnceLock<Result<Arc<Vec<u8>>, String>>>;
 
 #[derive(Default)]
 struct CacheInner {
+    /// The kind byte of chunks looked at without decompressing them whole.
+    kinds: HashMap<(String, u64), u8>,
     chunks: HashMap<(String, u64), (Slot, u64)>,
     bytes: usize,
     clock: u64,
 }
 
 impl ChunkCache {
+    /// The kind byte of the object at `location` in `pack`. Every object in
+    /// a chunk has the same kind, so the chunk isn't decompressed for it.
+    pub fn kind(&self, pack: &Pack, location: &Location) -> io::Result<u8> {
+        let key = (pack.name.clone(), location.chunk_offset);
+        {
+            let inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(kind) = inner.kinds.get(&key) {
+                return Ok(*kind);
+            }
+            let cached = inner.chunks.get(&key).and_then(|(slot, _)| slot.get());
+            if let Some(Ok(chunk)) = cached
+                && let Some(kind) = chunk.first()
+            {
+                return Ok(*kind);
+            }
+        }
+        let kind = pack.chunk_kind(location)?;
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        inner.kinds.insert(key, kind);
+        Ok(kind)
+    }
+
     /// The decompressed chunk at `location` in `pack`.
     pub fn chunk(&self, pack: &Pack, location: &Location) -> io::Result<Arc<Vec<u8>>> {
         let key = (pack.name.clone(), location.chunk_offset);

@@ -199,9 +199,11 @@ chunks, one after another, each a zstd frame
 ```
 
 A chunk decompresses to objects one after another, each one kind byte
-followed by the body, as in an object's own file. A writer groups objects by
-kind, in the order they arrived, into chunks of about 4 MiB before
-compression, so versions of a file that arrive together compress together;
+followed by the body, as in an object's own file. Every object in a chunk
+has the same kind, so a reader that only wants an object's kind reads the
+chunk's first byte. A writer groups objects by kind, in the order they
+arrived, into chunks of about 4 MiB before compression, so versions of a
+file that arrive together compress together;
 an object larger than that has a chunk to itself. Objects of 1 GiB or more
 aren't packed.
 
