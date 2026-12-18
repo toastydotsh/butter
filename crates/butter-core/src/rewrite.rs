@@ -42,7 +42,10 @@ pub fn new_on(repo: &mut Repo, parent_id: ObjectId, description: String) -> Resu
     // The parents an unused working copy leaves behind, which become heads
     // only with nothing else on them, since snapshots take a working copy
     // that's a head to have no descendants.
-    let freed: Vec<ObjectId> = if unused {
+    // A working copy on the root alone, as in a new clone, frees nothing,
+    // which saves reading every commit to find out.
+    let on_root = old.parents.iter().all(|parent| *parent == ObjectId::ROOT);
+    let freed: Vec<ObjectId> = if unused && !on_root {
         let graph = Graph::load(repo)?;
         old.parents
             .iter()

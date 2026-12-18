@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -69,11 +69,15 @@ pub(crate) fn checkout(
     files: &BTreeMap<Vec<u8>, FileState>,
     expect: Expect,
 ) -> Result<BTreeMap<Vec<u8>, FileState>> {
+    let comparing = crate::trace::span("checkout: compare trees");
     let changes = diff_trees(store, from, to)?;
+    drop(comparing);
     let root_dir = Root::open(root, repo_dir)?;
     let tmp_dir = open_tmp_dir(repo_dir)?;
 
+    let checking = crate::trace::span("checkout: check what's on disk");
     preflight(store, &root_dir, &tmp_dir, to, &changes, files, expect)?;
+    drop(checking);
     let mut files = files.clone();
 
     // Remove deleted files first, so a directory can take the place of a
@@ -104,6 +108,7 @@ pub(crate) fn checkout(
         }
     }
 
+    let writing = crate::trace::span("checkout: write files");
     // Each file is written independently, so write them in parallel.
     // In the order their contents are stored, so files packed together are
     // read together.
@@ -114,9 +119,27 @@ pub(crate) fn checkout(
     to_write.sort_by_cached_key(|(_, entry)| store.locality(&entry.id));
     let written: Vec<(Vec<u8>, FileState)> = to_write
         .par_iter()
-        .map(|(change, entry)| write_file(store, &root_dir, &tmp_dir, &change.path, *entry))
+        // Files of one directory are written one after another, so each
+        // thread keeps the last directory it opened.
+        .map_init(
+            || None,
+            |last_dir, (change, entry)| {
+                let new = change.before.is_none();
+                write_file(
+                    store,
+                    &root_dir,
+                    &tmp_dir,
+                    last_dir,
+                    &change.path,
+                    *entry,
+                    new,
+                )
+            },
+        )
         .collect::<Result<_>>()?;
     files.extend(written);
+    drop(writing);
+    let _syncing = crate::trace::span("checkout: sync");
 
     // Make the new files durable before the caller records them as checked
     // out, so a power loss can't leave an empty file recorded as an edit.
@@ -134,18 +157,35 @@ fn written_files_synced() -> bool {
     !cfg!(target_os = "linux")
 }
 
-/// Writes one file into place and returns its new state.
+/// Writes one file into place and returns its new state. `new` says the
+/// checkout adds the file rather than replacing one.
 fn write_file(
     store: &Store,
     root_dir: &Root,
     tmp_dir: &OwnedFd,
+    last_dir: &mut Option<(Vec<u8>, OwnedFd)>,
     path: &[u8],
     entry: FileEntry,
+    new: bool,
 ) -> Result<(Vec<u8>, FileState)> {
     let (parent, name) = split_parent(path);
-    let dir = open_dir(root_dir, parent, true)?.expect("open_dir creates directories");
+    if last_dir.as_ref().is_none_or(|(opened, _)| opened != parent) {
+        let dir = open_dir(root_dir, parent, true)?.expect("open_dir creates directories");
+        *last_dir = Some((parent.to_vec(), dir));
+    }
+    let dir = &last_dir.as_ref().expect("just opened").1;
     let tmp_name = random_name();
-    if entry.kind.is_large() {
+    // A file the checkout adds is made where it goes, if nothing is there:
+    // every rename between directories waits for one lock of the whole
+    // filesystem, which is most of the time a large checkout takes. One
+    // that replaces a file is still written apart and renamed over it, so
+    // the old contents are there until the new ones are whole.
+    let made_in_place = new
+        && !entry.kind.is_large()
+        && create_in_place(dir, name, entry.kind, &store.read_blob(&entry.id)?)
+            .map_err(|err| checkout_error(path, "write", err))?;
+    if made_in_place {
+    } else if entry.kind.is_large() {
         let mut contents = store.open_large(&entry.id)?;
         let written = write_tmp_from(tmp_dir, &tmp_name, entry.kind, &mut contents)
             .map_err(|err| checkout_error(path, "write", err))
@@ -164,11 +204,13 @@ fn write_file(
         write_tmp(tmp_dir, &tmp_name, entry.kind, &contents)
             .map_err(|err| checkout_error(path, "write", err))?;
     }
-    if let Err(err) = rustix::fs::renameat(tmp_dir, &tmp_name, &dir, OsStr::from_bytes(name)) {
+    if !made_in_place
+        && let Err(err) = rustix::fs::renameat(tmp_dir, &tmp_name, dir, OsStr::from_bytes(name))
+    {
         let _ = rustix::fs::unlinkat(tmp_dir, &tmp_name, AtFlags::empty());
         return Err(checkout_error(path, "replace", err));
     }
-    let stat = rustix::fs::statat(&dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW)
+    let stat = rustix::fs::statat(dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|err| checkout_error(path, "read", err))?;
     let state = FileState {
         kind: entry.kind,
@@ -242,8 +284,16 @@ fn preflight(
         .map(|change| change.path.as_slice())
         .collect();
 
+    // Directories found to be directories, or files this checkout deletes,
+    // and ones found not to be there, so the files of one directory ask
+    // about it once.
+    let mut checked: HashSet<&[u8]> = HashSet::new();
+    let mut absent: HashSet<&[u8]> = HashSet::new();
     for change in changes {
-        check_on_disk(root_dir, change, files, expect)?;
+        // Nothing is in a directory that isn't there.
+        if !absent.contains(split_parent(&change.path).0) {
+            check_on_disk(root_dir, change, files, expect)?;
+        }
         let Some(entry) = change.after else {
             continue;
         };
@@ -275,8 +325,13 @@ fn preflight(
         // Every directory above a new file must be a directory, or a file
         // this checkout deletes.
         let mut ancestor = split_parent(&change.path).0;
-        while !ancestor.is_empty() {
-            if let Some(stat) = stat_at(root_dir, ancestor)?
+        // One that was checked had every directory above it checked too.
+        while !ancestor.is_empty() && checked.insert(ancestor) {
+            let stat = stat_at(root_dir, ancestor)?;
+            if stat.is_none() {
+                absent.insert(ancestor);
+            }
+            if let Some(stat) = stat
                 && FileType::from_raw_mode(stat.st_mode) != FileType::Directory
                 && !removed.contains(ancestor)
             {
@@ -643,6 +698,49 @@ fn open_dir(root: &Root, path: &[u8], create: bool) -> Result<Option<OwnedFd>> {
         }
     }
     Ok(Some(dir))
+}
+
+/// Makes a file or symlink named `name` in `dir`, unless something has
+/// that name already, which it reports as `false`. A file it couldn't
+/// finish writing is removed.
+fn create_in_place(
+    dir: &impl AsFd,
+    name: &[u8],
+    kind: EntryKind,
+    contents: &[u8],
+) -> io::Result<bool> {
+    let name = OsStr::from_bytes(name);
+    if kind == EntryKind::Symlink {
+        return match rustix::fs::symlinkat(OsStr::from_bytes(contents), dir, name) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Ok(false),
+            Err(err) => Err(err.into()),
+        };
+    }
+    let mode = if kind.is_executable() { 0o777 } else { 0o666 };
+    let fd = match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::EXIST) => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let mut file = File::from(fd);
+    let written = file.write_all(contents).and_then(|()| {
+        if written_files_synced() {
+            file.sync_all()
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(err) = written {
+        let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+        return Err(err);
+    }
+    Ok(true)
 }
 
 fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> io::Result<()> {

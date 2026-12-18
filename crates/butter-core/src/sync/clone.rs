@@ -50,9 +50,13 @@ pub fn finish(
         .copied()
         .ok_or_else(|| Error::Sync(format!("{remote} has no bookmark named {name:?}")))?;
     let _checkout = crate::trace::span("clone: check out");
+    let setting = crate::trace::span("clone: set the bookmark");
     bookmark::set(repo, name, commit)?;
+    drop(setting);
     // Such as getting the large files the checkout needs.
+    let preparing = crate::trace::span("clone: get large files");
     before_checkout(repo, &commit)?;
+    drop(preparing);
     new_on(repo, commit, String::new())?;
     Ok(Some(Cloned {
         bookmark: name.to_owned(),
