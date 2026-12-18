@@ -95,7 +95,28 @@ fn without_a_terminal_or_flags_it_says_what_to_pass() {
 
     let output = setup(&repo, &["--shell", "tcsh"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no integration for \"tcsh\""));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid value 'tcsh'"));
+}
+
+#[test]
+fn flags_are_checked_like_answers() {
+    let repo = TestRepo::empty();
+    for (args, problem) in [
+        (&["--name", " "][..], "can't be empty"),
+        (&["--email", "essam"][..], "doesn't look like an email"),
+        (&["--key", "SHA256:nothing"][..], "no key SHA256:nothing"),
+    ] {
+        let output = setup(&repo, args);
+        assert!(!output.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(problem), "{args:?}: {error}");
+    }
+    assert!(
+        !repo
+            .global_config()
+            .with_file_name("butter.toml.before-butter")
+            .exists()
+    );
 }
 
 #[test]

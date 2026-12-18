@@ -2,7 +2,7 @@
 //!
 //! It's built the way Bubble Tea apps are: a model of the answers so far,
 //! an `update` that changes it for each key pressed, and a `view` that
-//! draws it, in a few lines below the prompt rather than taking over the
+//! draws it, in the lines below the prompt rather than taking over the
 //! screen.
 
 use anyhow::Result;
@@ -14,24 +14,35 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, TerminalOptions, Viewport};
 
 use super::install::{Env, Shell};
-use super::{Current, Plan};
+use super::{Current, Plan, check_email, check_name};
 use crate::commands::hook::Harness;
 
 /// butter's color, a warm yellow.
 const ACCENT: Color = Color::Indexed(221);
 const DIM: Color = Color::DarkGray;
 
-/// How many lines the questionnaire takes.
-const HEIGHT: u16 = 20;
+/// The most rows a list shows at once; longer ones scroll.
+const MAX_ROWS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Name,
     Email,
     Harnesses,
-    Shell,
+    Shells,
     Key,
     Review,
+}
+
+/// One row of a list to choose several from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row<T> {
+    item: T,
+    /// What's known about it here, such as "found here".
+    note: &'static str,
+    /// Set up already, so there's nothing to choose.
+    done: bool,
+    chosen: bool,
 }
 
 /// A choice of sign-in key.
@@ -42,29 +53,20 @@ struct KeyChoice {
     value: Option<String>,
 }
 
-/// A harness to choose, and what's known about it here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HarnessRow {
-    harness: Harness,
-    found: bool,
-    installed: bool,
-    chosen: bool,
-}
-
 /// The answers so far, and where the questionnaire is.
 #[derive(Debug, Clone)]
 pub(super) struct Model {
     step: Step,
     name: String,
     email: String,
-    harnesses: Vec<HarnessRow>,
-    cursor: usize,
-    shell: Option<(Shell, bool)>,
-    add_shell: bool,
+    harnesses: Vec<Row<Harness>>,
+    harness_cursor: usize,
+    shells: Vec<Row<Shell>>,
+    shell_cursor: usize,
     keys: Vec<KeyChoice>,
     key: usize,
     current: Current,
-    error: Option<String>,
+    error: Option<&'static str>,
     /// `Some(true)` once the plan is accepted, `Some(false)` if setup was
     /// left.
     finished: Option<bool>,
@@ -75,18 +77,38 @@ impl Model {
         let harnesses = current
             .harnesses
             .iter()
-            .map(|(harness, found, installed)| HarnessRow {
-                harness: *harness,
-                found: *found,
-                installed: *installed,
+            .map(|(harness, found, installed)| Row {
+                item: *harness,
+                note: match (installed, found) {
+                    (true, _) => "set up already",
+                    (false, true) => "found here",
+                    (false, false) => "not found",
+                },
+                done: *installed,
                 // Harnesses found here are chosen, unless they're set up.
                 chosen: *found && !*installed,
+            })
+            .collect();
+        // Shells used here, or the login shell; the login shell is chosen.
+        let shells = current
+            .shells
+            .iter()
+            .filter(|(_, found, _, login)| *found || *login)
+            .map(|(shell, _, installed, login)| Row {
+                item: *shell,
+                note: match (installed, login) {
+                    (true, _) => "set up already",
+                    (false, true) => "your login shell",
+                    (false, false) => "found here",
+                },
+                done: *installed,
+                chosen: *login && !*installed,
             })
             .collect();
         let mut keys = vec![KeyChoice {
             label: match &current.key {
                 Some(key) => format!("Keep {key}"),
-                None => "Let butter choose, from the agent or ~/.ssh/id_ed25519".to_owned(),
+                None => "Let butter pick: the agent's key, or ~/.ssh/id_ed25519".to_owned(),
             },
             value: None,
         }];
@@ -103,12 +125,12 @@ impl Model {
         }
         Model {
             step: Step::Name,
-            name: current.name.clone(),
-            email: current.email.clone(),
+            name: current.suggested_name.clone(),
+            email: current.suggested_email.clone(),
             harnesses,
-            cursor: 0,
-            shell: current.shell,
-            add_shell: current.shell.is_some_and(|(_, installed)| !installed),
+            harness_cursor: 0,
+            shells,
+            shell_cursor: 0,
             keys,
             key: 0,
             current: current.clone(),
@@ -117,18 +139,37 @@ impl Model {
         }
     }
 
-    /// The steps asked, in order; a shell butter can't set up, or a choice
-    /// of key with nothing to choose, isn't asked about.
+    /// The steps asked, in order; a list with nothing in it isn't asked
+    /// about.
     fn steps(&self) -> Vec<Step> {
         let mut steps = vec![Step::Name, Step::Email, Step::Harnesses];
-        if self.shell.is_some() {
-            steps.push(Step::Shell);
+        if !self.shells.is_empty() {
+            steps.push(Step::Shells);
         }
         if self.keys.len() > 1 {
             steps.push(Step::Key);
         }
         steps.push(Step::Review);
         steps
+    }
+
+    /// How many lines the tallest step takes, so the questionnaire never
+    /// cuts one off.
+    pub(super) fn height(&self) -> u16 {
+        let list = |rows: usize| rows.min(MAX_ROWS);
+        let review = 2 * (2 + self.harnesses.len() + self.shells.len());
+        let body = [
+            list(self.harnesses.len()),
+            list(self.shells.len()),
+            list(self.keys.len()),
+            review,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        // The title, a blank, the question, a two-line hint, a blank, the
+        // body, an error, and the help.
+        (body + 9) as u16
     }
 
     fn move_by(&mut self, offset: isize) {
@@ -142,25 +183,18 @@ impl Model {
         self.error = None;
     }
 
-    /// What the answers so far would change.
+    /// What the answers so far would change: what's different from
+    /// butter's config, even if it came from Git's.
     pub(super) fn plan(&self) -> Plan {
-        let changed = |answer: &str, now: &str| {
+        let changed = |answer: &str, now: &Option<String>| {
             let answer = answer.trim();
-            (!answer.is_empty() && answer != now).then(|| answer.to_owned())
+            (!answer.is_empty() && Some(answer) != now.as_deref()).then(|| answer.to_owned())
         };
         Plan {
             name: changed(&self.name, &self.current.name),
             email: changed(&self.email, &self.current.email),
-            harnesses: self
-                .harnesses
-                .iter()
-                .filter(|row| row.chosen)
-                .map(|row| row.harness)
-                .collect(),
-            shell: self
-                .shell
-                .filter(|_| self.add_shell)
-                .map(|(shell, _)| shell),
+            harnesses: chosen(&self.harnesses),
+            shells: chosen(&self.shells),
             key: self.keys[self.key].value.clone(),
         }
     }
@@ -176,24 +210,16 @@ impl Model {
             return;
         }
         match (key.code, self.step) {
-            (KeyCode::Esc | KeyCode::BackTab, Step::Name) if key.code == KeyCode::Esc => {
-                self.finished = Some(false);
-            }
+            (KeyCode::Esc, Step::Name) => self.finished = Some(false),
             (KeyCode::Esc | KeyCode::BackTab, _) => self.move_by(-1),
-            (KeyCode::Enter | KeyCode::Tab, Step::Name) => {
-                if self.name.trim().is_empty() {
-                    self.error = Some("Your name goes in every commit you make.".to_owned());
-                } else {
-                    self.move_by(1);
-                }
-            }
-            (KeyCode::Enter | KeyCode::Tab, Step::Email) => {
-                if !self.email.contains('@') {
-                    self.error = Some("That doesn't look like an email address.".to_owned());
-                } else {
-                    self.move_by(1);
-                }
-            }
+            (KeyCode::Enter | KeyCode::Tab, Step::Name) => match check_name(&self.name) {
+                Some(problem) => self.error = Some(problem),
+                None => self.move_by(1),
+            },
+            (KeyCode::Enter | KeyCode::Tab, Step::Email) => match check_email(&self.email) {
+                Some(problem) => self.error = Some(problem),
+                None => self.move_by(1),
+            },
             (KeyCode::Enter, Step::Review) => self.finished = Some(true),
             (KeyCode::Enter | KeyCode::Tab, _) => self.move_by(1),
             (code, Step::Name | Step::Email) => {
@@ -218,19 +244,8 @@ impl Model {
                     _ => {}
                 }
             }
-            (KeyCode::Up | KeyCode::Char('k'), Step::Harnesses) => {
-                self.cursor = self.cursor.saturating_sub(1);
-            }
-            (KeyCode::Down | KeyCode::Char('j'), Step::Harnesses) => {
-                self.cursor = (self.cursor + 1).min(self.harnesses.len() - 1);
-            }
-            (KeyCode::Char(' ') | KeyCode::Char('x'), Step::Harnesses) => {
-                let row = &mut self.harnesses[self.cursor];
-                row.chosen = !row.chosen;
-            }
-            (KeyCode::Char('y') | KeyCode::Left, Step::Shell) => self.add_shell = true,
-            (KeyCode::Char('n') | KeyCode::Right, Step::Shell) => self.add_shell = false,
-            (KeyCode::Char(' '), Step::Shell) => self.add_shell = !self.add_shell,
+            (code, Step::Harnesses) => choose(code, &mut self.harnesses, &mut self.harness_cursor),
+            (code, Step::Shells) => choose(code, &mut self.shells, &mut self.shell_cursor),
             (KeyCode::Up | KeyCode::Char('k'), Step::Key) => self.key = self.key.saturating_sub(1),
             (KeyCode::Down | KeyCode::Char('j'), Step::Key) => {
                 self.key = (self.key + 1).min(self.keys.len() - 1);
@@ -251,14 +266,15 @@ impl Model {
             Line::from(vec![
                 Span::styled(
                     " butter setup ",
-                    Style::new().fg(Color::Black).bg(ACCENT).bold(),
+                    Style::new()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
                 Span::styled(
-                    steps
-                        .iter()
-                        .enumerate()
-                        .map(|(n, _)| if n <= at { "●" } else { "○" })
+                    (0..steps.len())
+                        .map(|n| if n <= at { "●" } else { "○" })
                         .collect::<Vec<_>>()
                         .join(" "),
                     Style::new().fg(ACCENT),
@@ -266,12 +282,13 @@ impl Model {
             ]),
             Line::raw(""),
         ];
-        let question = |title: &str, hint: &str| {
-            vec![
-                Line::styled(title.to_owned(), Style::new().bold()),
-                Line::styled(hint.to_owned(), Style::new().fg(DIM)),
-                Line::raw(""),
-            ]
+        let question = |lines: &mut Vec<Line>, title: &str, hint: &str| {
+            lines.push(Line::styled(
+                title.to_owned(),
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+            lines.push(Line::styled(hint.to_owned(), Style::new().fg(DIM)));
+            lines.push(Line::raw(""));
         };
         let input = |text: &str| {
             Line::from(vec![
@@ -282,83 +299,55 @@ impl Model {
         };
         let help = match self.step {
             Step::Name => {
-                lines.extend(question(
+                question(
+                    &mut lines,
                     "What's your name?",
                     "It goes in the commits you make.",
-                ));
+                );
                 lines.push(input(&self.name));
                 "enter next · esc quit"
             }
             Step::Email => {
-                lines.extend(question(
+                question(
+                    &mut lines,
                     "What's your email address?",
                     "It goes in your commits, next to your name.",
-                ));
+                );
                 lines.push(input(&self.email));
                 "enter next · esc back"
             }
             Step::Harnesses => {
-                lines.extend(question(
+                question(
+                    &mut lines,
                     "Which agent harnesses should record their sessions?",
                     "butter adds its hooks or plugin to each, so their prompts, tool calls, and \
                      edits go in your changes' timelines.",
-                ));
-                for (n, row) in self.harnesses.iter().enumerate() {
-                    let pointer = if n == self.cursor { "› " } else { "  " };
-                    let mark = if row.chosen { "◉" } else { "○" };
-                    let note = match (row.installed, row.found) {
-                        (true, _) => "set up already",
-                        (false, true) => "found here",
-                        (false, false) => "not found",
-                    };
-                    let style = if n == self.cursor {
-                        Style::new().fg(ACCENT)
-                    } else {
-                        Style::new()
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(pointer, Style::new().fg(ACCENT)),
-                        Span::styled(format!("{mark} {:<12}", row.harness.name()), style),
-                        Span::styled(note, Style::new().fg(DIM)),
-                    ]));
-                }
+                );
+                rows(
+                    &mut lines,
+                    &self.harnesses,
+                    self.harness_cursor,
+                    Harness::name,
+                );
                 "↑↓ move · space choose · enter next · esc back"
             }
-            Step::Shell => {
-                let (shell, installed) = self.shell.expect("asked only with a shell");
-                let hint = if installed {
-                    format!("It's in your {} startup already.", shell.name())
-                } else {
-                    format!(
-                        "So `butter w cd` changes directory, and commands complete, in {}.",
-                        shell.name()
-                    )
-                };
-                lines.extend(question("Add shell integration and completions?", &hint));
-                let choice = |label: &str, chosen: bool| {
-                    if chosen {
-                        Span::styled(
-                            format!(" {label} "),
-                            Style::new().fg(Color::Black).bg(ACCENT).bold(),
-                        )
-                    } else {
-                        Span::styled(format!(" {label} "), Style::new().fg(DIM))
-                    }
-                };
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    choice("Yes", self.add_shell),
-                    Span::raw("  "),
-                    choice("No", !self.add_shell),
-                ]));
-                "←→ or y/n choose · enter next · esc back"
+            Step::Shells => {
+                question(
+                    &mut lines,
+                    "Which shells should get butter's integration and completions?",
+                    "So `butter w cd` changes directory, and butter's commands complete.",
+                );
+                rows(&mut lines, &self.shells, self.shell_cursor, Shell::name);
+                "↑↓ move · space choose · enter next · esc back"
             }
             Step::Key => {
-                lines.extend(question(
+                question(
+                    &mut lines,
                     "Which SSH key do you sign in to hosts with?",
                     "These are the keys in your SSH agent, such as 1Password's.",
-                ));
-                for (n, choice) in self.keys.iter().enumerate() {
+                );
+                let start = window(self.key, self.keys.len());
+                for (n, choice) in self.keys.iter().enumerate().skip(start).take(MAX_ROWS) {
                     let (pointer, style) = if n == self.key {
                         ("› ", Style::new().fg(ACCENT))
                     } else {
@@ -374,15 +363,17 @@ impl Model {
             Step::Review => {
                 let steps = self.plan().steps(env);
                 if steps.is_empty() {
-                    lines.extend(question(
+                    question(
+                        &mut lines,
                         "Everything's set up already.",
                         "Press enter to leave it as it is.",
-                    ));
+                    );
                 } else {
-                    lines.extend(question(
+                    question(
+                        &mut lines,
                         "butter setup will:",
-                        "Files it changes are kept beside them first.",
-                    ));
+                        "Each file it changes is backed up next to it first.",
+                    );
                     for (step, file) in steps {
                         lines.push(Line::from(vec![
                             Span::styled("  • ", Style::new().fg(ACCENT)),
@@ -394,9 +385,9 @@ impl Model {
                 "enter go ahead · esc back · ctrl+c quit"
             }
         };
-        if let Some(error) = &self.error {
+        if let Some(error) = self.error {
             lines.push(Line::raw(""));
-            lines.push(Line::styled(error.clone(), Style::new().fg(Color::Red)));
+            lines.push(Line::styled(error, Style::new().fg(Color::Red)));
         }
         let body = Rect {
             height: area.height.saturating_sub(1),
@@ -418,13 +409,83 @@ impl Model {
     }
 }
 
+/// What's chosen in `rows` that isn't set up already.
+fn chosen<T: Copy>(rows: &[Row<T>]) -> Vec<T> {
+    rows.iter()
+        .filter(|row| row.chosen && !row.done)
+        .map(|row| row.item)
+        .collect()
+}
+
+/// Moves through, or chooses in, a list of rows.
+fn choose<T>(code: KeyCode, rows: &mut [Row<T>], cursor: &mut usize) {
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => *cursor = cursor.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => *cursor = (*cursor + 1).min(rows.len() - 1),
+        KeyCode::Char(' ') | KeyCode::Char('x') => {
+            let row = &mut rows[*cursor];
+            if !row.done {
+                row.chosen = !row.chosen;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The first row shown of `len`, so the one at `cursor` is in view.
+fn window(cursor: usize, len: usize) -> usize {
+    if len <= MAX_ROWS {
+        0
+    } else {
+        cursor.saturating_sub(MAX_ROWS / 2).min(len - MAX_ROWS)
+    }
+}
+
+/// Draws a list of rows to choose several from.
+fn rows<T: Copy>(
+    lines: &mut Vec<Line>,
+    rows: &[Row<T>],
+    cursor: usize,
+    name: impl Fn(T) -> &'static str,
+) {
+    let start = window(cursor, rows.len());
+    for (n, row) in rows.iter().enumerate().skip(start).take(MAX_ROWS) {
+        let pointer = if n == cursor { "› " } else { "  " };
+        // What's set up already shows as chosen, dimmed: there's nothing
+        // to undo by unchoosing it.
+        let mark = if row.chosen || row.done { "◉" } else { "○" };
+        let style = match (row.done, n == cursor) {
+            (true, _) => Style::new().fg(DIM),
+            (false, true) => Style::new().fg(ACCENT),
+            (false, false) => Style::new(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(pointer, Style::new().fg(ACCENT)),
+            Span::styled(format!("{mark} {:<12}", name(row.item)), style),
+            Span::styled(row.note, Style::new().fg(DIM)),
+        ]));
+    }
+}
+
 /// Asks the questions, and returns what to change, or `None` if setup was
 /// left.
 pub(super) fn ask(env: &Env, current: &Current) -> Result<Option<Plan>> {
-    let mut terminal = ratatui::try_init_with_options(TerminalOptions {
-        viewport: Viewport::Inline(HEIGHT),
-    })?;
     let mut model = Model::new(current);
+    let rows = ratatui::crossterm::terminal::size()
+        .map(|(_, rows)| rows)
+        .unwrap_or(24);
+    let height = model.height().min(rows.saturating_sub(1)).max(8);
+    let started = ratatui::try_init_with_options(TerminalOptions {
+        viewport: Viewport::Inline(height),
+    });
+    let mut terminal = match started {
+        Ok(terminal) => terminal,
+        Err(err) => {
+            // It may have turned raw mode on before it failed.
+            let _ = ratatui::crossterm::terminal::disable_raw_mode();
+            return Err(err.into());
+        }
+    };
     let result = (|| -> Result<Option<Plan>> {
         loop {
             terminal.draw(|frame| model.view(frame, env))?;
@@ -440,7 +501,8 @@ pub(super) fn ask(env: &Env, current: &Current) -> Result<Option<Plan>> {
     })();
     // The questions go, leaving the prompt and what setup says after.
     let _ = terminal.clear();
-    ratatui::try_restore()?;
+    let _ = terminal.show_cursor();
+    ratatui::crossterm::terminal::disable_raw_mode()?;
     result
 }
 
@@ -448,18 +510,12 @@ pub(super) fn ask(env: &Env, current: &Current) -> Result<Option<Plan>> {
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::KeyEventState;
 
     use super::*;
     use crate::ssh::AgentKey;
 
     fn press(model: &mut Model, code: KeyCode) {
-        model.update(KeyEvent {
-            code,
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        });
+        model.update(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
     fn type_text(model: &mut Model, text: &str) {
@@ -470,15 +526,22 @@ mod tests {
 
     fn current() -> Current {
         Current {
-            name: String::new(),
-            email: String::new(),
+            name: None,
+            email: None,
+            suggested_name: String::new(),
+            suggested_email: String::new(),
             harnesses: vec![
                 (Harness::ClaudeCode, true, false),
                 (Harness::Codex, true, true),
                 (Harness::Opencode, false, false),
                 (Harness::Pi, false, false),
             ],
-            shell: Some((Shell::Zsh, false)),
+            shells: vec![
+                (Shell::Bash, true, true, false),
+                (Shell::Zsh, true, false, true),
+                (Shell::Fish, false, false, false),
+                (Shell::Nu, true, false, false),
+            ],
             key: None,
             agent_keys: vec![
                 AgentKey {
@@ -501,13 +564,14 @@ mod tests {
             claude_dir: home.join(".claude"),
             codex_dir: home.join(".codex"),
             zsh_dir: home.clone(),
+            nu_dir: home.join(".config/nushell"),
             path: Vec::new(),
             home,
         }
     }
 
     fn screen(model: &Model) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(90, HEIGHT)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(90, model.height())).unwrap();
         terminal.draw(|frame| model.view(frame, &env())).unwrap();
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
@@ -528,7 +592,7 @@ mod tests {
         assert!(screen(&model).contains("What's your name?"));
         // A name is needed.
         press(&mut model, KeyCode::Enter);
-        assert!(screen(&model).contains("goes in every commit"));
+        assert!(screen(&model).contains("can't be empty"));
         type_text(&mut model, "Essam");
         press(&mut model, KeyCode::Enter);
         type_text(&mut model, "essam");
@@ -538,21 +602,33 @@ mod tests {
         press(&mut model, KeyCode::Enter);
 
         // Claude Code is found and not set up, so it's chosen; Codex is set
-        // up already. Choose Pi too.
+        // up already, so it shows chosen, dimmed, and can't be unchosen.
         let shown = screen(&model);
         assert!(shown.contains("◉ Claude Code"), "{shown}");
         assert!(
-            shown.contains("○ Codex") && shown.contains("set up already"),
+            shown.contains("◉ Codex") && shown.contains("set up already"),
             "{shown}"
         );
         press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Char(' '));
         press(&mut model, KeyCode::Down);
         press(&mut model, KeyCode::Down);
         press(&mut model, KeyCode::Char(' '));
         press(&mut model, KeyCode::Enter);
 
-        assert!(screen(&model).contains("Add shell integration and completions?"));
+        // Shells used here: bash is set up, zsh is the login shell, and nu
+        // is found; fish isn't, so it isn't offered. Choose nu too.
+        let shown = screen(&model);
+        assert!(
+            shown.contains("◉ zsh") && shown.contains("your login shell"),
+            "{shown}"
+        );
+        assert!(!shown.contains("fish"), "{shown}");
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Char(' '));
         press(&mut model, KeyCode::Enter);
+
         assert!(screen(&model).contains("SHA256:two home"));
         press(&mut model, KeyCode::Down);
         press(&mut model, KeyCode::Enter);
@@ -571,6 +647,7 @@ mod tests {
             review.contains("completions for zsh\n    ~/.zshrc"),
             "{review}"
         );
+        assert!(!review.contains("Codex"), "{review}");
         press(&mut model, KeyCode::Enter);
         assert_eq!(model.finished, Some(true));
         assert_eq!(
@@ -579,19 +656,34 @@ mod tests {
                 name: Some("Essam".to_owned()),
                 email: Some("essam@example.com".to_owned()),
                 harnesses: vec![Harness::ClaudeCode, Harness::Pi],
-                shell: Some(Shell::Zsh),
+                shells: vec![Shell::Zsh, Shell::Nu],
                 key: Some("SHA256:one".to_owned()),
             }
         );
     }
 
     #[test]
+    fn a_name_from_git_is_saved_when_accepted() {
+        let mut current = current();
+        current.suggested_name = "Mohammad".to_owned();
+        current.suggested_email = "mohammad@example.com".to_owned();
+        let mut model = Model::new(&current);
+        press(&mut model, KeyCode::Enter);
+        press(&mut model, KeyCode::Enter);
+        let plan = model.plan();
+        assert_eq!(plan.name.as_deref(), Some("Mohammad"));
+        assert_eq!(plan.email.as_deref(), Some("mohammad@example.com"));
+    }
+
+    #[test]
     fn answers_already_set_change_nothing_and_esc_goes_back_or_leaves() {
         let mut current = current();
-        current.name = "Mohammad".to_owned();
-        current.email = "mohammad@example.com".to_owned();
+        current.name = Some("Mohammad".to_owned());
+        current.email = Some("mohammad@example.com".to_owned());
+        current.suggested_name = "Mohammad".to_owned();
+        current.suggested_email = "mohammad@example.com".to_owned();
         current.harnesses = vec![(Harness::ClaudeCode, true, true)];
-        current.shell = None;
+        current.shells.clear();
         current.agent_keys.clear();
         let mut model = Model::new(&current);
         assert_eq!(
@@ -614,5 +706,45 @@ mod tests {
         let mut model = Model::new(&current);
         model.update(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(model.finished, Some(false));
+    }
+
+    #[test]
+    fn many_keys_scroll_and_a_full_review_fits() {
+        let mut current = current();
+        current.agent_keys = (0..20)
+            .map(|n| AgentKey {
+                fingerprint: format!("SHA256:key{n}"),
+                comment: String::new(),
+            })
+            .collect();
+        let mut model = Model::new(&current);
+        type_text(&mut model, "Essam");
+        press(&mut model, KeyCode::Enter);
+        type_text(&mut model, "essam@example.com");
+        for _ in 0..3 {
+            press(&mut model, KeyCode::Enter);
+        }
+        assert_eq!(model.step, Step::Key);
+        for _ in 0..15 {
+            press(&mut model, KeyCode::Down);
+        }
+        let shown = screen(&model);
+        assert!(shown.contains("› SHA256:key14"), "{shown}");
+        assert!(!shown.contains("SHA256:key0\n"), "{shown}");
+
+        // Every harness and shell chosen still fits.
+        for row in &mut model.harnesses {
+            row.chosen = true;
+        }
+        for row in &mut model.shells {
+            row.chosen = true;
+        }
+        press(&mut model, KeyCode::Enter);
+        let review = screen(&model);
+        assert!(review.contains("enter go ahead"), "{review}");
+        assert!(
+            review.contains("for nu\n    ~/.config/nushell/autoload/butter.nu"),
+            "{review}"
+        );
     }
 }

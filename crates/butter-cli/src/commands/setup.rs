@@ -1,8 +1,8 @@
 //! `butter setup`: a questionnaire that sets up butter on this machine.
 //!
 //! It asks for your name and email, which agent harnesses you use and
-//! whether to add butter's hooks to them, whether to add shell integration
-//! and completions, and which SSH key to sign in to hosts with. Then it
+//! whether to add butter's hooks to them, which shells to add integration
+//! and completions to, and which SSH key to sign in to hosts with. Then it
 //! shows what it will change, and changes it. Without a terminal, flags say
 //! what to set instead, so an agent or a script can run it.
 
@@ -35,9 +35,10 @@ pub struct Args {
     #[arg(long = "harness", value_enum)]
     harnesses: Vec<Harness>,
 
-    /// Add shell integration and completions to this shell's startup.
-    #[arg(long)]
-    shell: Option<String>,
+    /// Add shell integration and completions to a shell's startup: bash,
+    /// zsh, fish, or nu. Repeat for several.
+    #[arg(long = "shell", value_parser = ["bash", "zsh", "fish", "nu"])]
+    shells: Vec<String>,
 
     /// The SSH key to sign in to hosts with: a key file, the public key
     /// itself, or the `SHA256:` fingerprint of a key in the agent.
@@ -55,8 +56,24 @@ pub struct Plan {
     pub name: Option<String>,
     pub email: Option<String>,
     pub harnesses: Vec<Harness>,
-    pub shell: Option<Shell>,
+    pub shells: Vec<Shell>,
     pub key: Option<String>,
+}
+
+/// Why a name can't be used, if it can't.
+pub fn check_name(name: &str) -> Option<&'static str> {
+    name.trim()
+        .is_empty()
+        .then_some("Your name goes in every commit you make, so it can't be empty.")
+}
+
+/// Why an email address can't be used, if it can't.
+pub fn check_email(email: &str) -> Option<&'static str> {
+    let email = email.trim();
+    let fine = email.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty() && !domain.is_empty() && !email.contains(char::is_whitespace)
+    });
+    (!fine).then_some("That doesn't look like an email address.")
 }
 
 impl Plan {
@@ -77,7 +94,7 @@ impl Plan {
             }
             (Some(name), None) => steps.push((format!("Set your name to {name}"), config.clone())),
             (None, Some(email)) => {
-                steps.push((format!("Set your email to {email}"), config.clone()))
+                steps.push((format!("Set your email to {email}"), config.clone()));
             }
             (None, None) => {}
         }
@@ -94,7 +111,7 @@ impl Plan {
                 shown(env, &env.harness_file(*harness)),
             ));
         }
-        if let Some(shell) = self.shell {
+        for shell in &self.shells {
             steps.push((
                 format!("Add shell integration and completions for {}", shell.name()),
                 shown(env, &shell.file(env)),
@@ -112,13 +129,31 @@ fn shown(env: &Env, path: &std::path::Path) -> String {
     }
 }
 
+/// What a change was to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Config,
+    Harness(Harness),
+    Shell(Shell),
+}
+
+impl Part {
+    fn name(self) -> String {
+        match self {
+            Part::Config => "butter's config".to_owned(),
+            Part::Harness(harness) => harness.name().to_owned(),
+            Part::Shell(shell) => format!("{} startup", shell.name()),
+        }
+    }
+}
+
 /// Makes the changes `plan` says, each one whatever the others did, and
 /// returns what each did.
-pub fn apply(env: &Env, plan: &Plan) -> Vec<(String, Result<Outcome>)> {
+fn apply(env: &Env, plan: &Plan) -> Vec<(Part, Result<Outcome>)> {
     let mut done = Vec::new();
     if plan.name.is_some() || plan.email.is_some() || plan.key.is_some() {
         done.push((
-            "butter's config".to_owned(),
+            Part::Config,
             install::set_config(
                 env,
                 plan.name.as_deref(),
@@ -129,31 +164,32 @@ pub fn apply(env: &Env, plan: &Plan) -> Vec<(String, Result<Outcome>)> {
     }
     for harness in &plan.harnesses {
         done.push((
-            harness.name().to_owned(),
+            Part::Harness(*harness),
             install::install_harness(env, *harness),
         ));
     }
-    if let Some(shell) = plan.shell {
+    for shell in &plan.shells {
         let integration = crate::commands::shell::integration(shell.name());
         done.push((
-            format!("{} startup", shell.name()),
-            install::install_shell(env, shell, &integration),
+            Part::Shell(*shell),
+            install::install_shell(env, *shell, &integration),
         ));
     }
     done
 }
 
 /// Prints what `apply` did.
-fn report(env: &Env, done: &[(String, Result<Outcome>)]) -> Result<()> {
+fn report(env: &Env, done: &[(Part, Result<Outcome>)]) -> Result<()> {
     let mut failed = 0;
-    for (what, outcome) in done {
+    for (part, outcome) in done {
+        let what = part.name();
         match outcome {
             Ok(Outcome::Unchanged(path)) => {
                 println!("  {what}: already set up in {}", shown(env, path));
             }
             Ok(Outcome::Created(path)) => println!("  {what}: wrote {}", shown(env, path)),
             Ok(Outcome::Changed { path, backup }) => println!(
-                "  {what}: updated {}, keeping the old one as {}",
+                "  {what}: updated {}, with the old one kept as {}",
                 shown(env, path),
                 shown(env, backup)
             ),
@@ -163,11 +199,25 @@ fn report(env: &Env, done: &[(String, Result<Outcome>)]) -> Result<()> {
             }
         }
     }
+    let changed = |wanted: Part| {
+        done.iter().any(|(part, outcome)| {
+            *part == wanted && matches!(outcome, Ok(Outcome::Created(_) | Outcome::Changed { .. }))
+        })
+    };
+    if changed(Part::Harness(Harness::Codex)) {
+        println!("Codex skips new hooks until you trust them: run /hooks in Codex.");
+    }
+    if changed(Part::Shell(Shell::Zsh)) && !install::zsh_has_compinit(env) {
+        println!(
+            "zsh completes commands once completion is on; add `autoload -Uz compinit && \
+             compinit` to ~/.zshrc, before butter's line."
+        );
+    }
     if done
         .iter()
-        .any(|(what, outcome)| what == "Codex" && outcome.is_ok())
+        .any(|(part, outcome)| matches!(part, Part::Shell(_)) && outcome.is_ok())
     {
-        println!("Codex asks you to trust new hooks: run /hooks in Codex.");
+        println!("Open a new shell for its changes.");
     }
     if failed > 0 {
         bail!("{failed} of the changes couldn't be made");
@@ -178,13 +228,18 @@ fn report(env: &Env, done: &[(String, Result<Outcome>)]) -> Result<()> {
 /// What setup starts from: what's set up already, and what's found.
 #[derive(Debug, Clone)]
 pub struct Current {
-    pub name: String,
-    pub email: String,
+    /// The name and email butter's config has.
+    pub name: Option<String>,
+    pub email: Option<String>,
+    /// What to suggest without them, from Git's config.
+    pub suggested_name: String,
+    pub suggested_email: String,
     /// Each harness, whether it's found here, and whether butter's hooks
     /// are in it.
     pub harnesses: Vec<(Harness, bool, bool)>,
-    /// The shell `$SHELL` names, and whether its integration is there.
-    pub shell: Option<(Shell, bool)>,
+    /// Each shell, whether it's used here, whether butter's integration is
+    /// in its startup, and whether it's `$SHELL`.
+    pub shells: Vec<(Shell, bool, bool, bool)>,
     /// The configured sign-in key, if any.
     pub key: Option<String>,
     /// The agent's keys, to choose from.
@@ -198,6 +253,7 @@ impl Current {
         let git = |field: &str| {
             std::process::Command::new("git")
                 .args(["config", "--global", field])
+                .stdin(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .output()
                 .ok()
@@ -205,15 +261,16 @@ impl Current {
                 .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
                 .unwrap_or_default()
         };
-        let name = config.user.name.clone().unwrap_or_else(|| git("user.name"));
-        let email = config
-            .user
-            .email
-            .clone()
-            .unwrap_or_else(|| git("user.email"));
+        let login = Shell::from_env();
         Current {
-            name,
-            email,
+            suggested_name: config.user.name.clone().unwrap_or_else(|| git("user.name")),
+            suggested_email: config
+                .user
+                .email
+                .clone()
+                .unwrap_or_else(|| git("user.email")),
+            name: config.user.name.clone(),
+            email: config.user.email.clone(),
             harnesses: Harness::ALL
                 .iter()
                 .map(|harness| {
@@ -224,7 +281,18 @@ impl Current {
                     )
                 })
                 .collect(),
-            shell: Shell::from_env().map(|shell| (shell, install::shell_installed(env, shell))),
+            shells: Shell::ALL
+                .iter()
+                .map(|shell| {
+                    let integration = crate::commands::shell::integration(shell.name());
+                    (
+                        *shell,
+                        env.has_shell(*shell),
+                        install::shell_installed(env, *shell, &integration),
+                        login == Some(*shell),
+                    )
+                })
+                .collect(),
             key: config.sync.key.clone(),
             agent_keys: crate::ssh::agent_keys(&config.sync),
         }
@@ -233,17 +301,28 @@ impl Current {
 
 pub fn run(args: Args) -> Result<()> {
     let env = Env::from_system()?;
-    let shell = match &args.shell {
-        Some(name) => Some(Shell::named(name).ok_or_else(|| {
-            anyhow::anyhow!("butter has no integration for {name:?}; use bash, zsh, fish, or nu")
-        })?),
-        None => None,
-    };
+    if let Some(problem) = args.name.as_deref().and_then(check_name) {
+        bail!("{problem}");
+    }
+    if let Some(problem) = args.email.as_deref().and_then(check_email) {
+        bail!("{problem}");
+    }
+    if let Some(key) = &args.key {
+        // It must name a key butter can sign with before it's saved.
+        let config =
+            butter_core::config::load(&env.home, Some(&env.butter_config)).unwrap_or_default();
+        crate::ssh::Signer::from_config(&config.sync, Some(key))
+            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    }
     let plan = Plan {
-        name: args.name,
-        email: args.email,
+        name: args.name.map(|name| name.trim().to_owned()),
+        email: args.email.map(|email| email.trim().to_owned()),
         harnesses: args.harnesses,
-        shell,
+        shells: args
+            .shells
+            .iter()
+            .map(|name| Shell::named(name).expect("clap checked the shell"))
+            .collect(),
         key: args.key,
     };
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -264,7 +343,7 @@ pub fn run(args: Args) -> Result<()> {
         );
     };
     if plan.is_empty() {
-        println!("Nothing to change.");
+        println!("Everything's set up already.");
         return Ok(());
     }
     if args.dry_run {
@@ -276,4 +355,19 @@ pub fn run(args: Args) -> Result<()> {
     }
     println!("Setting up butter:");
     report(&env, &apply(&env, &plan))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_emails_are_checked() {
+        assert!(check_name("  ").is_some());
+        assert!(check_name("Essam").is_none());
+        for bad in ["", "essam", "@example.com", "essam@", "es sam@example.com"] {
+            assert!(check_email(bad).is_some(), "{bad:?}");
+        }
+        assert!(check_email("essam@example.com").is_none());
+    }
 }

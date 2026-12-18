@@ -1,14 +1,16 @@
 //! What `butter setup` changes on this machine: butter's own config, agent
-//! harnesses' hooks and plugins, and the shell's startup file. Each change
-//! is made only if it isn't there already, and a file that had other
-//! contents is backed up first.
+//! harnesses' hooks and plugins, and shells' startup files. Each change is
+//! made only if it isn't there already, a file that had other contents is
+//! backed up first, and a file reached through a symlink, as dotfile
+//! managers make, is changed where it is.
 
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use super::json::Json;
+use super::json::{Json, indent_of};
 use crate::commands::hook::Harness;
 
 /// Where things are on this machine. Tests point it at a directory of
@@ -26,7 +28,9 @@ pub struct Env {
     pub codex_dir: PathBuf,
     /// `$ZDOTDIR`, or the home directory.
     pub zsh_dir: PathBuf,
-    /// The directories in `$PATH`, for finding harnesses' programs.
+    /// nushell's config directory.
+    pub nu_dir: PathBuf,
+    /// The directories in `$PATH`, for finding programs.
     pub path: Vec<PathBuf>,
 }
 
@@ -38,9 +42,16 @@ impl Env {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };
-        let config_home = var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        let xdg = var("XDG_CONFIG_HOME");
+        let config_home = xdg.clone().unwrap_or_else(|| home.join(".config"));
         let butter_config = butter_core::config::global_config_path()
             .unwrap_or_else(|| config_home.join("butter/butter.toml"));
+        // nushell follows `$XDG_CONFIG_HOME`, but without it, macOS keeps
+        // its config with other applications'.
+        let nu_dir = match xdg {
+            None if cfg!(target_os = "macos") => home.join("Library/Application Support/nushell"),
+            _ => config_home.join("nushell"),
+        };
         Ok(Env {
             claude_dir: var("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             codex_dir: var("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
@@ -48,6 +59,7 @@ impl Env {
             path: std::env::var_os("PATH")
                 .map(|path| std::env::split_paths(&path).collect())
                 .unwrap_or_default(),
+            nu_dir,
             home,
             config_home,
             butter_config,
@@ -64,6 +76,10 @@ impl Env {
         }
     }
 
+    fn on_path(&self, program: &str) -> bool {
+        self.path.iter().any(|dir| dir.join(program).is_file())
+    }
+
     /// Whether a harness looks installed: its program is on `$PATH`, or
     /// its config directory exists.
     pub fn has_harness(&self, harness: Harness) -> bool {
@@ -73,7 +89,19 @@ impl Env {
             Harness::Opencode => ("opencode", self.config_home.join("opencode")),
             Harness::Pi => ("pi", self.home.join(".pi")),
         };
-        dir.is_dir() || self.path.iter().any(|dir| dir.join(program).is_file())
+        dir.is_dir() || self.on_path(program)
+    }
+
+    /// Whether a shell looks used here: it's on `$PATH`, or its startup
+    /// file exists.
+    pub fn has_shell(&self, shell: Shell) -> bool {
+        let startup = match shell {
+            Shell::Bash => self.home.join(".bashrc"),
+            Shell::Zsh => self.zsh_dir.join(".zshrc"),
+            Shell::Fish => self.config_home.join("fish"),
+            Shell::Nu => self.nu_dir.clone(),
+        };
+        startup.exists() || self.on_path(shell.name())
     }
 }
 
@@ -88,32 +116,64 @@ pub enum Outcome {
     Changed { path: PathBuf, backup: PathBuf },
 }
 
+/// Where writing to `path` should go: through a symlink, to the file it
+/// names, so a dotfile manager's link stays a link.
+fn target_of(path: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path)
+            .with_context(|| format!("{} is a symlink to nothing", path.display())),
+        _ => Ok(path.to_owned()),
+    }
+}
+
 /// Writes `contents` to `path`, which had `old`, or nothing: atomically,
-/// keeping its permissions, after copying the old contents beside it.
+/// keeping its permissions, after copying the old contents beside it. If
+/// the file changed since `old` was read, nothing is written.
 fn write_file(path: &Path, old: Option<&str>, contents: &str) -> Result<Outcome> {
     if old == Some(contents) {
         return Ok(Outcome::Unchanged(path.to_owned()));
     }
-    let dir = path.parent().context("a file to write has a directory")?;
+    let target = target_of(path)?;
+    let dir = target.parent().context("a file to write has a directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    let mode = std::fs::metadata(&target)
+        .map(|metadata| metadata.permissions().mode() & 0o7777)
+        .ok();
     let backup = match old {
-        Some(old) => Some(write_backup(path, old)?),
+        Some(old) => Some(write_backup(&target, old, mode.unwrap_or(0o600))?),
         None => None,
     };
     let mut file = tempfile::Builder::new()
         .prefix(".butter-setup-")
         .tempfile_in(dir)
-        .with_context(|| format!("writing in {}", dir.display()))?;
+        .with_context(|| {
+            format!(
+                "can't write in {}; if something else manages {}, add butter's part there",
+                dir.display(),
+                path.display()
+            )
+        })?;
     file.write_all(contents.as_bytes())
-        .with_context(|| format!("writing {}", path.display()))?;
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(file.path(), metadata.permissions());
-    }
+        .with_context(|| format!("writing {}", target.display()))?;
+    // An existing file keeps its permissions; a new one gets the usual.
+    std::fs::set_permissions(
+        file.path(),
+        std::fs::Permissions::from_mode(mode.unwrap_or(0o644)),
+    )
+    .with_context(|| format!("writing {}", target.display()))?;
     file.as_file()
         .sync_all()
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.persist(path)
-        .with_context(|| format!("writing {}", path.display()))?;
+        .with_context(|| format!("writing {}", target.display()))?;
+    // Something else, such as the harness itself, may have written it
+    // meanwhile; then its write is kept, and this one isn't made.
+    if read_if_there(&target)?.as_deref() != old {
+        bail!(
+            "{} changed while butter was setting it up; run `butter setup` again",
+            path.display()
+        );
+    }
+    file.persist(&target)
+        .with_context(|| format!("writing {}", target.display()))?;
     Ok(match backup {
         Some(backup) => Outcome::Changed {
             path: path.to_owned(),
@@ -123,8 +183,9 @@ fn write_file(path: &Path, old: Option<&str>, contents: &str) -> Result<Outcome>
     })
 }
 
-/// Keeps `old` beside `path`, under a name no earlier backup has.
-fn write_backup(path: &Path, old: &str) -> Result<PathBuf> {
+/// Keeps `old` beside `path`, under a name no earlier backup has, with
+/// `mode`, the file's own permissions, since it may hold secrets.
+fn write_backup(path: &Path, old: &str, mode: u32) -> Result<PathBuf> {
     let name = path
         .file_name()
         .context("a file to back up has a name")?
@@ -140,10 +201,12 @@ fn write_backup(path: &Path, old: &str) -> Result<PathBuf> {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(mode)
             .open(&backup)
         {
             Ok(mut file) => {
                 file.write_all(old.as_bytes())
+                    .and_then(|()| file.sync_all())
                     .with_context(|| format!("writing {}", backup.display()))?;
                 return Ok(backup);
             }
@@ -244,12 +307,12 @@ fn runs(entries: &[Json], command: &str) -> bool {
 
 /// Adds butter's hooks to a harness's JSON hooks file, `{"hooks": {EVENT:
 /// [...]}}`, leaving every hook already there, and not adding one that's
-/// there already.
-fn merge_hooks(old: Option<&str>, payload: &str, path: &Path) -> Result<String> {
+/// there already. Returns the merged settings, and whether they changed.
+fn merge_hooks(old: Option<&str>, payload: &str, path: &Path) -> Result<(String, bool)> {
     let mut settings = match old {
         Some(text) if !text.trim().is_empty() => Json::parse(text).with_context(|| {
             format!(
-                "{} isn't valid JSON, so butter won't change it; fix it, or add the hooks \
+                "{} isn't strict JSON, so butter won't change it; fix it, or add the hooks \
                  `butter hook setup` prints yourself",
                 path.display()
             )
@@ -260,6 +323,7 @@ fn merge_hooks(old: Option<&str>, payload: &str, path: &Path) -> Result<String> 
     let Some(Json::Object(events)) = payload.get("hooks") else {
         unreachable!("butter's hooks are an object of events");
     };
+    let mut changed = false;
     let hooks = settings
         .entry("hooks", Json::Object(Vec::new()))
         .with_context(|| format!("{} isn't a JSON object", path.display()))?;
@@ -271,10 +335,14 @@ fn merge_hooks(old: Option<&str>, payload: &str, path: &Path) -> Result<String> 
             continue;
         };
         let existing = hooks
-            .entry(event, Json::Array(Vec::new()))
+            .entry(&event.value, Json::Array(Vec::new()))
             .expect("hooks is an object");
         let Json::Array(existing) = existing else {
-            bail!("\"hooks\".\"{event}\" in {} isn't a list", path.display());
+            bail!(
+                "\"hooks\".\"{}\" in {} isn't a list",
+                event.value,
+                path.display()
+            );
         };
         for entry in ours {
             let command = entry
@@ -285,10 +353,12 @@ fn merge_hooks(old: Option<&str>, payload: &str, path: &Path) -> Result<String> 
                 .expect("butter's hooks run a command");
             if !runs(existing, &command) {
                 existing.push(entry.clone());
+                changed = true;
             }
         }
     }
-    Ok(settings.to_pretty())
+    let indent = old.map(indent_of).unwrap_or_else(|| "  ".to_owned());
+    Ok((settings.to_text(&indent), changed))
 }
 
 /// Installs butter's hooks or plugin into `harness`.
@@ -297,13 +367,9 @@ pub fn install_harness(env: &Env, harness: Harness) -> Result<Outcome> {
     let old = read_if_there(&path)?;
     let contents = match harness {
         Harness::ClaudeCode | Harness::Codex => {
-            let merged = merge_hooks(old.as_deref(), harness.payload(), &path)?;
+            let (merged, changed) = merge_hooks(old.as_deref(), harness.payload(), &path)?;
             // Hooks already there leave the file as it's written.
-            let same = old
-                .as_deref()
-                .and_then(|old| Json::parse(old).ok())
-                .is_some_and(|old| Json::parse(&merged).ok() == Some(old));
-            if same {
+            if !changed && old.is_some() {
                 return Ok(Outcome::Unchanged(path));
             }
             merged
@@ -320,8 +386,9 @@ pub fn harness_installed(env: &Env, harness: Harness) -> bool {
         return false;
     };
     match harness {
-        Harness::ClaudeCode | Harness::Codex => merge_hooks(Some(&old), harness.payload(), &path)
-            .is_ok_and(|merged| Json::parse(&merged).ok() == Json::parse(&old).ok()),
+        Harness::ClaudeCode | Harness::Codex => {
+            merge_hooks(Some(&old), harness.payload(), &path).is_ok_and(|(_, changed)| !changed)
+        }
         Harness::Opencode | Harness::Pi => old == harness.payload(),
     }
 }
@@ -336,6 +403,8 @@ pub enum Shell {
 }
 
 impl Shell {
+    pub const ALL: [Shell; 4] = [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::Nu];
+
     /// The shell `$SHELL` names, if butter supports it.
     pub fn from_env() -> Option<Shell> {
         let shell = std::env::var_os("SHELL")?;
@@ -347,7 +416,7 @@ impl Shell {
             "bash" => Some(Shell::Bash),
             "zsh" => Some(Shell::Zsh),
             "fish" => Some(Shell::Fish),
-            "nu" => Some(Shell::Nu),
+            "nu" | "nushell" => Some(Shell::Nu),
             _ => None,
         }
     }
@@ -367,8 +436,8 @@ impl Shell {
             Shell::Bash => env.home.join(".bashrc"),
             Shell::Zsh => env.zsh_dir.join(".zshrc"),
             Shell::Fish => env.config_home.join("fish/conf.d/butter.fish"),
-            // Nushell sources what's in its autoload directory at start.
-            Shell::Nu => env.config_home.join("nushell/autoload/butter.nu"),
+            // nushell sources what's in its autoload directory at start.
+            Shell::Nu => env.nu_dir.join("autoload/butter.nu"),
         }
     }
 }
@@ -384,6 +453,16 @@ fn shell_line(shell: Shell) -> String {
     }
 }
 
+/// Whether a startup file loads butter's shell integration, on a line that
+/// isn't a comment.
+fn loads_integration(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        !line.starts_with('#')
+            && (line.contains("butter shell init") || line.contains("btr shell init"))
+    })
+}
+
 /// Adds butter's shell integration to `shell`'s startup, unless it's there.
 /// `integration` is what `butter shell init nu` prints, which nushell needs
 /// as a file, since it can't run a command to load one.
@@ -394,7 +473,7 @@ pub fn install_shell(env: &Env, shell: Shell, integration: &str) -> Result<Outco
         Shell::Nu => integration.to_owned(),
         Shell::Fish => format!("{}\n", shell_line(shell)),
         Shell::Bash | Shell::Zsh => match &old {
-            Some(old) if old.contains("butter shell init") => old.clone(),
+            Some(old) if loads_integration(old) => old.clone(),
             Some(old) => {
                 let separator = if old.is_empty() || old.ends_with('\n') {
                     ""
@@ -415,20 +494,32 @@ pub fn install_shell(env: &Env, shell: Shell, integration: &str) -> Result<Outco
     write_file(&path, old.as_deref(), &contents)
 }
 
-pub fn shell_installed(env: &Env, shell: Shell) -> bool {
-    read_if_there(&shell.file(env))
+/// Whether `shell`'s startup loads butter's integration as it is now. A
+/// copy of nushell's from an earlier butter isn't.
+pub fn shell_installed(env: &Env, shell: Shell, integration: &str) -> bool {
+    let Ok(Some(text)) = read_if_there(&shell.file(env)) else {
+        return false;
+    };
+    match shell {
+        Shell::Nu => text == integration,
+        _ => loads_integration(&text),
+    }
+}
+
+/// Whether zsh's startup sets up completion, which butter's completions
+/// need, with `compinit`.
+pub fn zsh_has_compinit(env: &Env) -> bool {
+    read_if_there(&Shell::Zsh.file(env))
         .ok()
         .flatten()
-        .is_some_and(|text| {
-            text.contains("butter shell init") || text.contains("butter shell integration")
-        })
+        .is_some_and(|text| text.contains("compinit") || text.contains("oh-my-zsh"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn env(dir: &Path) -> Env {
+    pub(crate) fn env(dir: &Path) -> Env {
         Env {
             home: dir.to_owned(),
             config_home: dir.join(".config"),
@@ -436,8 +527,13 @@ mod tests {
             claude_dir: dir.join(".claude"),
             codex_dir: dir.join(".codex"),
             zsh_dir: dir.to_owned(),
+            nu_dir: dir.join(".config/nushell"),
             path: vec![dir.join("bin")],
         }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
@@ -446,6 +542,7 @@ mod tests {
         let env = env(dir.path());
         let first = set_config(&env, Some("Essam"), Some("essam@example.com"), None).unwrap();
         assert_eq!(first, Outcome::Created(env.butter_config.clone()));
+        assert_eq!(mode(&env.butter_config), 0o644);
         std::fs::write(
             &env.butter_config,
             "# mine\n[user]\nname = \"Old\" # was\n\n[watch]\nenabled = false\n",
@@ -463,7 +560,6 @@ mod tests {
         assert!(text.contains("[watch]\nenabled = false"), "{text}");
         assert!(text.contains("[sync]\nkey = \"SHA256:abc\""), "{text}");
         assert!(std::fs::read_to_string(backup).unwrap().contains("\"Old\""));
-        // The same again changes nothing.
         let again = set_config(&env, Some("Mohammad"), None, Some("SHA256:abc")).unwrap();
         assert_eq!(again, Outcome::Unchanged(env.butter_config.clone()));
         let config = butter_core::config::load(dir.path(), Some(&env.butter_config)).unwrap();
@@ -476,32 +572,23 @@ mod tests {
         let env = env(dir.path());
         let path = env.harness_file(Harness::ClaudeCode);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mine = r#"{
-  "model": "opus",
-  "hooks": {
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "notify-send done"
-          }
-        ]
-      }
-    ]
-  },
-  "alwaysThinkingEnabled": true
-}
-"#;
+        let mine = "{\n    \"model\": \"opus\",\n    \"big\": 12345678901234567890123,\n    \"hooks\": {\n        \"Stop\": [\n            {\n                \"hooks\": [\n                    {\n                        \"type\": \"command\",\n                        \"command\": \"notify-send d\\u00f6ne\"\n                    }\n                ]\n            }\n        ]\n    },\n    \"alwaysThinkingEnabled\": true\n}\n";
         std::fs::write(&path, mine).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!harness_installed(&env, Harness::ClaudeCode));
         let outcome = install_harness(&env, Harness::ClaudeCode).unwrap();
-        assert!(matches!(outcome, Outcome::Changed { .. }), "{outcome:?}");
+        let Outcome::Changed { backup, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
         let text = std::fs::read_to_string(&path).unwrap();
+        // Only what's added is new: the rest reads as it did, indentation,
+        // numbers, and escapes included.
+        assert!(text.starts_with("{\n    \"model\": \"opus\",\n    \"big\": 12345678901234567890123,\n    \"hooks\": {\n        \"Stop\": [\n            {\n                \"hooks\": [\n                    {\n                        \"type\": \"command\",\n                        \"command\": \"notify-send d\\u00f6ne\""), "{text}");
+        assert!(
+            text.ends_with("    \"alwaysThinkingEnabled\": true\n}\n"),
+            "{text}"
+        );
         let json = Json::parse(&text).unwrap();
-        let Json::Object(top) = &json else { panic!() };
-        let keys: Vec<&str> = top.iter().map(|(key, _)| key.as_str()).collect();
-        assert_eq!(keys, ["model", "hooks", "alwaysThinkingEnabled"]);
         let stop = json
             .get("hooks")
             .unwrap()
@@ -510,14 +597,15 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(stop.len(), 2, "{text}");
-        assert!(text.contains("notify-send done"));
         assert!(json.get("hooks").unwrap().get("UserPromptSubmit").is_some());
         assert!(harness_installed(&env, Harness::ClaudeCode));
         assert_eq!(
             install_harness(&env, Harness::ClaudeCode).unwrap(),
             Outcome::Unchanged(path.clone())
         );
-        let backup = path.with_file_name("settings.json.before-butter");
+        // The file and its backup keep its permissions.
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&backup), 0o600);
         assert_eq!(std::fs::read_to_string(backup).unwrap(), mine);
     }
 
@@ -527,8 +615,9 @@ mod tests {
         let env = env(dir.path());
         let path = env.harness_file(Harness::Codex);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut theirs = Json::parse(Harness::Codex.payload()).unwrap().to_pretty();
-        theirs = theirs.replace("\"butter hook codex\"", "\"/usr/local/bin/btr hook codex\"");
+        let theirs = Harness::Codex
+            .payload()
+            .replace("\"butter hook codex\"", "\"/usr/local/bin/btr hook codex\"");
         std::fs::write(&path, &theirs).unwrap();
         assert!(harness_installed(&env, Harness::Codex));
         assert_eq!(
@@ -546,7 +635,7 @@ mod tests {
         std::fs::write(&path, "{ // a comment\n}").unwrap();
         let error = install_harness(&env, Harness::ClaudeCode).unwrap_err();
         assert!(
-            format!("{error:#}").contains("isn't valid JSON"),
+            format!("{error:#}").contains("isn't strict JSON"),
             "{error:#}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ // a comment\n}");
@@ -575,32 +664,65 @@ mod tests {
     }
 
     #[test]
+    fn a_symlinked_file_is_changed_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        std::fs::create_dir_all(dir.path().join("dotfiles")).unwrap();
+        let real = dir.path().join("dotfiles/zshrc");
+        std::fs::write(&real, "export A=1\n").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join(".zshrc")).unwrap();
+        install_shell(&env, Shell::Zsh, "").unwrap();
+        assert!(
+            std::fs::symlink_metadata(dir.path().join(".zshrc"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&real)
+                .unwrap()
+                .contains("butter shell init zsh")
+        );
+        assert!(dir.path().join("dotfiles/zshrc.before-butter").is_file());
+    }
+
+    #[test]
     fn the_shell_line_is_added_once_at_the_end() {
         let dir = tempfile::tempdir().unwrap();
         let env = env(dir.path());
         let rc = dir.path().join(".zshrc");
-        std::fs::write(&rc, "export A=1").unwrap();
+        std::fs::write(&rc, "export A=1\n# eval \"$(butter shell init zsh)\"").unwrap();
+        // A commented-out line doesn't count.
+        assert!(!shell_installed(&env, Shell::Zsh, ""));
         install_shell(&env, Shell::Zsh, "").unwrap();
         let text = std::fs::read_to_string(&rc).unwrap();
-        assert!(
-            text.starts_with("export A=1\n\n# butter's shell integration"),
-            "{text}"
-        );
+        assert!(text.contains("\n\n# butter's shell integration"), "{text}");
         assert!(
             text.ends_with("eval \"$(butter shell init zsh)\"\n"),
             "{text}"
         );
-        assert!(shell_installed(&env, Shell::Zsh));
+        assert!(shell_installed(&env, Shell::Zsh, ""));
         assert_eq!(
             install_shell(&env, Shell::Zsh, "").unwrap(),
             Outcome::Unchanged(rc)
         );
-        install_shell(&env, Shell::Nu, "# butter shell integration for nushell.\n").unwrap();
-        assert!(shell_installed(&env, Shell::Nu));
+
+        // Loading it as btr counts.
+        std::fs::write(
+            dir.path().join(".bashrc"),
+            "eval \"$(btr shell init bash)\"\n",
+        )
+        .unwrap();
+        assert!(shell_installed(&env, Shell::Bash, ""));
+
+        // nushell's copy counts only while it's what butter writes now.
+        install_shell(&env, Shell::Nu, "# version 1\n").unwrap();
+        assert!(shell_installed(&env, Shell::Nu, "# version 1\n"));
+        assert!(!shell_installed(&env, Shell::Nu, "# version 2\n"));
     }
 
     #[test]
-    fn harnesses_are_found_by_their_program_or_directory() {
+    fn harnesses_and_shells_are_found_by_their_program_or_files() {
         let dir = tempfile::tempdir().unwrap();
         let env = env(dir.path());
         assert!(!env.has_harness(Harness::Pi));
@@ -610,5 +732,10 @@ mod tests {
         std::fs::write(dir.path().join("bin/codex"), "").unwrap();
         assert!(env.has_harness(Harness::Codex));
         assert!(!env.has_harness(Harness::ClaudeCode));
+        assert!(!env.has_shell(Shell::Fish));
+        std::fs::write(dir.path().join("bin/fish"), "").unwrap();
+        assert!(env.has_shell(Shell::Fish));
+        std::fs::write(dir.path().join(".zshrc"), "").unwrap();
+        assert!(env.has_shell(Shell::Zsh));
     }
 }

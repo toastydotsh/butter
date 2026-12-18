@@ -297,7 +297,27 @@ impl Lookup {
         if let Some(agent) = &self.agent {
             command.env("SSH_AUTH_SOCK", agent);
         }
-        let Ok(output) = retry_busy(|| command.output()) else {
+        command.stdout(Stdio::piped());
+        let Ok(mut child) = retry_busy(|| command.spawn()) else {
+            return Vec::new();
+        };
+        // An agent that doesn't answer, such as a locked one, mustn't hold
+        // up the command; it's treated as holding no keys.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+            }
+        }
+        let Ok(output) = child.wait_with_output() else {
             return Vec::new();
         };
         if !output.status.success() {
