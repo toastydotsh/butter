@@ -15,6 +15,7 @@ anyhow = "1.0.105"
 assert_cmd = "2.2.2"
 blake3 = "1.8.9"
 sha2 = "0.11"
+icu_normalizer = "2.4"
 butter-core = { path = "crates/butter-core" }
 butter-scan = { path = "crates/butter-scan" }
 butter-store = { path = "crates/butter-store" }

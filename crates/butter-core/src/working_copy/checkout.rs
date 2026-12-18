@@ -287,11 +287,12 @@ fn preflight(
         }
     }
 
-    if is_case_insensitive(tmp_dir)? {
+    let folding = probe_folding(tmp_dir)?;
+    if folding.case || folding.normalization {
         let paths = flatten(store, to)?.into_keys().collect::<Vec<_>>();
-        if let Some((one, other)) = case_collision(&paths) {
+        if let Some((one, other)) = name_collision(&paths, folding) {
             return Err(Error::Checkout(format!(
-                "can't check out both {} and {}: this filesystem ignores case",
+                "can't check out both {} and {}: this filesystem treats them as one name",
                 String::from_utf8_lossy(&one),
                 String::from_utf8_lossy(&other)
             )));
@@ -300,21 +301,33 @@ fn preflight(
     Ok(())
 }
 
-/// Two of `paths`' names, files or the directories above them, that only
-/// differ in case, if there are any. A file `Foo` and a directory `foo`
-/// collide too; a directory shared by several files doesn't collide with
-/// itself.
-fn case_collision(paths: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
+/// What a filesystem ignores when it compares names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Folding {
+    /// Case, as on macOS and Windows by default.
+    case: bool,
+    /// Unicode normalization, as APFS does even when it's case-sensitive,
+    /// so `é` written as one code point or as `e` and an accent are one
+    /// name.
+    normalization: bool,
+}
+
+/// Two of `paths`' names, files or the directories above them, that a
+/// filesystem ignoring what `folding` says would treat as one, if there
+/// are any. A file `Foo` and a directory `foo` collide too; a directory
+/// shared by several files doesn't collide with itself.
+fn name_collision(paths: &[Vec<u8>], folding: Folding) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut seen: HashMap<Vec<u8>, &[u8]> = HashMap::new();
     for path in paths {
         let mut name = path.as_slice();
         while !name.is_empty() {
-            match seen.get(&fold_case(name)) {
+            let key = fold(name, folding);
+            match seen.get(&key) {
                 Some(other) if *other != name => return Some((other.to_vec(), name.to_vec())),
                 // Seen as it is, so its own parents were checked then.
                 Some(_) => break,
                 None => {
-                    seen.insert(fold_case(name), name);
+                    seen.insert(key, name);
                 }
             }
             name = split_parent(name).0;
@@ -323,19 +336,39 @@ fn case_collision(paths: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
     None
 }
 
-/// A name with case folded away: Unicode lowercase for text, and ASCII
-/// lowercase, marked apart, for names that aren't UTF-8, so two different
-/// invalid bytes never fold to the same name.
-fn fold_case(name: &[u8]) -> Vec<u8> {
+/// A name with what `folding` says folded away. Text is decomposed, its
+/// case folded by uppercasing and then lowercasing, which also matches
+/// `ß` with `ss` and `ς` with `σ` as full Unicode case folding does, and
+/// decomposed again, as Unicode's canonical caseless matching does. Names
+/// that aren't UTF-8 fold only ASCII, marked apart, so two different
+/// invalid bytes never fold to the same name. Folding more than a
+/// filesystem does only refuses a checkout it could have made.
+fn fold(name: &[u8], folding: Folding) -> Vec<u8> {
+    let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
     match std::str::from_utf8(name) {
         Ok(text) => {
+            let mut text = std::borrow::Cow::Borrowed(text);
+            if folding.normalization {
+                text = std::borrow::Cow::Owned(nfd.normalize(&text).into_owned());
+            }
+            if folding.case {
+                let folded = text.to_uppercase().to_lowercase();
+                text = std::borrow::Cow::Owned(match folding.normalization {
+                    true => nfd.normalize(&folded).into_owned(),
+                    false => folded,
+                });
+            }
             let mut folded = vec![b't'];
-            folded.extend_from_slice(text.to_lowercase().as_bytes());
+            folded.extend_from_slice(text.as_bytes());
             folded
         }
         Err(_) => {
             let mut folded = vec![b'b'];
-            folded.extend(name.to_ascii_lowercase());
+            if folding.case {
+                folded.extend(name.to_ascii_lowercase());
+            } else {
+                folded.extend_from_slice(name);
+            }
             folded
         }
     }
@@ -447,20 +480,38 @@ fn stat_at(root_dir: &Root, path: &[u8]) -> Result<Option<Stat>> {
 
 /// Whether the filesystem holding `dir` treats names that differ only in
 /// case as the same file, as macOS usually does.
-fn is_case_insensitive(dir: &OwnedFd) -> Result<bool> {
-    let name = format!("case-probe-{}", random_name());
-    let probe = |err| checkout_error(b"a case probe file", "create", err);
+/// What the filesystem `dir` is on ignores in names, found by making a
+/// file and looking it up by another spelling.
+fn probe_folding(dir: &OwnedFd) -> Result<Folding> {
+    let suffix = random_name();
+    Ok(Folding {
+        case: probe_one(
+            dir,
+            &format!("case-probe-{suffix}"),
+            &format!("CASE-PROBE-{suffix}"),
+        )?,
+        // `é` as one code point, then as `e` and a combining accent.
+        normalization: probe_one(
+            dir,
+            &format!("norm-probe-\u{e9}-{suffix}"),
+            &format!("norm-probe-e\u{301}-{suffix}"),
+        )?,
+    })
+}
+
+/// Whether a file made as `name` in `dir` is found as `other`.
+fn probe_one(dir: &OwnedFd, name: &str, other: &str) -> Result<bool> {
+    let probe = |err| checkout_error(b"a probe file", "create", err);
     rustix::fs::openat(
         dir,
-        name.as_str(),
+        name,
         OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )
     .map_err(probe)?;
-    let upper = name.to_ascii_uppercase();
-    let insensitive = rustix::fs::statat(dir, upper.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
-    let _ = rustix::fs::unlinkat(dir, name.as_str(), AtFlags::empty());
-    Ok(insensitive)
+    let found = rustix::fs::statat(dir, other, AtFlags::SYMLINK_NOFOLLOW).is_ok();
+    let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+    Ok(found)
 }
 
 // `Stat` field types differ between Linux and macOS, so these casts are
@@ -620,15 +671,39 @@ mod tests {
         let paths = |names: &[&str]| -> Vec<Vec<u8>> {
             names.iter().map(|name| name.as_bytes().to_vec()).collect()
         };
-        let collision = |names: &[&str]| case_collision(&paths(names)).is_some();
+        let both = Folding {
+            case: true,
+            normalization: true,
+        };
+        let collision = |names: &[&str]| name_collision(&paths(names), both).is_some();
         assert!(collision(&["README.md", "readme.md"]));
         assert!(collision(&["Foo", "foo/bar"]));
         assert!(collision(&["src/A/x", "src/a/y"]));
         assert!(collision(&["\u{c9}t\u{e9}", "\u{e9}t\u{e9}"]));
+        // Full case folding, beyond lowercasing.
+        assert!(collision(&["stra\u{df}e", "STRASSE"]));
+        assert!(collision(&[
+            "\u{3c3}\u{3bf}\u{3c2}",
+            "\u{3a3}\u{39f}\u{3a3}"
+        ]));
+        assert!(collision(&["\u{fb01}le", "FILE"]));
+        // Normalization, and the two together.
+        assert!(collision(&["caf\u{e9}", "cafe\u{301}"]));
+        assert!(collision(&["CAF\u{c9}", "cafe\u{301}"]));
         assert!(!collision(&["a/x", "a/y", "b"]));
         assert!(!collision(&["foo", "foobar"]));
         let invalid = |byte: u8| vec![b'a', byte];
-        assert!(case_collision(&[invalid(0xff), invalid(0xfe)]).is_none());
+        assert!(name_collision(&[invalid(0xff), invalid(0xfe)], both).is_none());
+
+        // A case-sensitive filesystem that ignores normalization.
+        let normalization = Folding {
+            case: false,
+            normalization: true,
+        };
+        let only = |names: &[&str]| name_collision(&paths(names), normalization).is_some();
+        assert!(only(&["caf\u{e9}", "cafe\u{301}"]));
+        assert!(!only(&["README.md", "readme.md"]));
+        assert!(!only(&["stra\u{df}e", "STRASSE"]));
     }
 
     #[test]
