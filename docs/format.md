@@ -262,6 +262,31 @@ a blob a visible commit needs is damage when it's missing, whatever any
 record says, and so is a blob missing without a record that counts.
 Removals are local and never pushed.
 
+## Release records
+
+A release names a commit for good. Each is a file in
+`.butter/releases/<hash>`, where `<hash>` is the BLAKE3 hash, in derive-key
+mode with the context `butter 2026 release name v1`, of the release's name,
+in lowercase hex. The file is the record below, optionally followed by an
+SSH signature over it in the namespace `butter-release`, joined as for
+reviews:
+
+```text
+butter release v1
+name <release name>
+commit <commit ID, 64 lowercase hex digits>
+author <name>
+email <email>
+time <milliseconds since the Unix epoch>
+message <the message as a JSON string>
+```
+
+A release's name follows the rules for bookmark names, and doesn't start
+with `butter-upload/`. The message is at most 16 KiB, written as JSON
+writes a string, with every character other than `"`, `\`, and control
+characters as it is, so a record has one form. Names and emails can't hold
+line breaks. A signature counts only if it's a trusted reviewer's.
+
 ## Review attestations
 
 Each review is a file in `.butter/reviews/<changes>/<hash>`, where `<changes>`

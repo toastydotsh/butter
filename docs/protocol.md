@@ -679,6 +679,42 @@ is the statement and signature, joined as format.md describes. The
 response is `200` with `{}`. A repeated redaction of the same event succeeds
 without changes.
 
+## Releases
+
+Optional: only for hosts that list `releases` in `info`'s `features`.
+
+A release names a commit for good, with a message, who made it, and when,
+and may be signed by a reviewer. Each is a record file as format.md
+describes. A host keeps each release's record exactly as sent, and a
+release's commit, with everything it reaches, counts as published, as if a
+bookmark pointed at it, so a fetch may want it.
+
+`GET /butter/v1/releases`, with a session unless the repository is public,
+returns every release:
+
+```json
+{"releases": ["butter release v1\nname v1.0\ncommit 3f2a...\n...", "..."]}
+```
+
+at most 100,000 of them, each at most 64 KiB, one per name. A client checks
+each record, ignores ones that aren't valid, and checks signatures against
+its own trusted reviewers.
+
+`POST /butter/v1/releases`, with a session, sends releases:
+
+```json
+{"releases": ["butter release v1\nname v1.0\n..."]}
+```
+
+The host MUST check that the user may push (403 `forbidden`), that each
+record is valid and its commit is published, through a bookmark or another
+release (400 `bad_request` and 409 `missing_objects`), and that no release
+of that name exists, unless it's byte for byte the same record, which
+succeeds without changes (409 `release_exists`). It then keeps all of them,
+or none, and answers `200` with `{}`. A host MUST NOT change or replace a
+release once kept; deleting one is the host's administrators' decision,
+outside this protocol.
+
 ## Limits a client applies
 
 Whatever a host advertises, the butter client accepts at most: 64 MiB per

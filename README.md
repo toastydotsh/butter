@@ -52,6 +52,8 @@ Every command first records the files on disk in the working-copy commit,
 | `butter peek NAME [--diff]` | Show what another workspace is changing |
 | `butter agents [--json]` | Experimental: list every workspace's changed lines |
 | `butter shell init SHELL` | Print shell integration for bash, zsh, fish, or nu |
+| `butter release create NAME [-r REV] -m MSG [--sign]` | Name a commit as a release, which never moves, optionally signed |
+| `butter release list` / `show NAME` / `delete NAME` | List, show, or delete releases here |
 | `butter verify` | Check that every object is intact and nothing is missing |
 | `butter gc [--keep N]` | Forget all but the last N operations (at most 1,024), and delete what nothing refers to |
 | `butter timeline [-r REV] [--json]` | Show the prompts, tool calls, replies, and edits behind a change |
@@ -129,6 +131,7 @@ butter clone https://toasty.sh/essam/project   # a new copy, on the host's defau
 butter remote add origin https://toasty.sh/essam/project
 butter fetch            # records the host's bookmarks as main@origin
 butter push -b main     # sends main, its reviews, and redacted timelines
+butter push --release v1.0   # sends a release, once its commit is on the host
 ```
 
 Pushing signs in with your SSH key: `[sync] key` in your config, or

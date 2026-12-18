@@ -80,6 +80,21 @@ Butter uses bookmarks, as jj does: named pointers to commits that people and
 agents create when they want to share or track a line of work. A workspace
 doesn't need a bookmark, because butter already tracks each workspace's head.
 
+### Releases
+
+A release names a commit for good, like an annotated Git tag: `butter
+release create v1.0 -m "..."` records the commit with a message, who made
+it, and when. With `--sign`, a reviewer signs it, as they would a review,
+so a release says who vouched for it, and `butter release list` shows
+whether the signature checks out against the trusted reviewers. A release's
+name works anywhere a revision does, after bookmarks. Making a release of a
+name that exists is refused, and a host never lets a pushed release change;
+`butter release delete` only deletes it here. `butter fetch` records the
+host's releases, keeping a different local release of the same name, and
+`butter push --release v1.0` sends one once its commit is on the host.
+Garbage collection keeps every release's commit. Releases convert to
+annotated Git tags.
+
 ### Ignored files
 
 Butter reads `.gitignore` and `.butterignore` files, which use the same
