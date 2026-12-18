@@ -1,5 +1,6 @@
 mod commands;
 mod http;
+mod ssh;
 mod ui;
 
 use std::process::ExitCode;

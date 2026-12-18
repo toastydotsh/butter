@@ -1,9 +1,5 @@
 //! `butter remote`, `butter fetch`, and `butter push`.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
 use anyhow::{Context, Result, bail};
 use butter_core::Repo;
 use butter_core::sync::auth::NAMESPACE;
@@ -32,6 +28,12 @@ enum RemoteCommand {
     /// Delete the temporary bookmarks an interrupted push left on a remote,
     /// which hold commits it sent.
     Clean { name: String },
+    /// Show the SSH key butter signs in to a remote with, and how, without
+    /// signing anything.
+    Key {
+        #[arg(default_value = "origin")]
+        name: String,
+    },
 }
 
 /// Fetch a remote's bookmarks, with their commits and reviews.
@@ -74,6 +76,12 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
                 ui::printable(&name),
                 ui::printable(&base.url)
             );
+        }
+        RemoteCommand::Key { name } => {
+            let repo = ui::open_repo_for_reading(global)?;
+            let configured = remote::get(&repo, &name).ok().and_then(|config| config.key);
+            let signer = crate::ssh::Signer::for_remote(&repo, configured.as_deref())?;
+            println!("{}", signer.describe());
         }
         RemoteCommand::List => {
             let repo = ui::open_repo_for_reading(global)?;
@@ -411,9 +419,8 @@ pub(crate) fn connect<'a>(
     let base = BaseUrl::parse(&config.url)?;
     let mut client = Client::new(https, base);
     if sign_in {
-        let key = key_file(repo, config.key.as_deref())?;
-        let public = std::fs::read_to_string(public_key_path(&key))
-            .with_context(|| format!("reading your SSH key {}", public_key_path(&key).display()))?;
+        let signer = crate::ssh::Signer::for_remote(repo, config.key.as_deref())?;
+        let public = signer.public_key().to_owned();
         let origin = client.base.origin.clone();
         let first = std::cell::Cell::new(true);
         client.keep_signed_in(
@@ -427,62 +434,11 @@ pub(crate) fn connect<'a>(
                         ui::printable(&origin)
                     );
                 }
-                sign(&key, statement).map_err(|err| butter_core::Error::Sync(err.to_string()))
+                signer
+                    .sign(NAMESPACE, statement)
+                    .map_err(|err| butter_core::Error::Sync(format!("{err:#}")))
             }),
         )?;
     }
     Ok(client)
-}
-
-/// The SSH key to sign in with: the remote's, the config's, or
-/// `~/.ssh/id_ed25519.pub`.
-fn key_file(repo: &Repo, remote_key: Option<&Path>) -> Result<PathBuf> {
-    let configured = remote_key.or(repo.config().sync.key.as_deref());
-    let home = std::env::home_dir().context("can't find your home directory")?;
-    let path = match configured {
-        Some(path) => match path.strip_prefix("~") {
-            Ok(rest) => home.join(rest),
-            Err(_) => path.to_owned(),
-        },
-        None => home.join(".ssh/id_ed25519.pub"),
-    };
-    Ok(path)
-}
-
-fn public_key_path(key: &Path) -> PathBuf {
-    if key.extension().is_some_and(|ext| ext == "pub") {
-        key.to_owned()
-    } else {
-        let mut public = key.as_os_str().to_owned();
-        public.push(".pub");
-        PathBuf::from(public)
-    }
-}
-
-/// Signs a sign-in statement with `ssh-keygen -Y sign`. A public key file
-/// is signed with through ssh-agent.
-fn sign(key: &Path, statement: &str) -> Result<String> {
-    let mut command = Command::new("ssh-keygen");
-    command
-        .args(["-q", "-Y", "sign", "-n", NAMESPACE, "-f"])
-        .arg(key);
-    if key.extension().is_some_and(|ext| ext == "pub") {
-        command.arg("-U");
-    }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("running ssh-keygen; is OpenSSH installed?")?;
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(statement.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        bail!("ssh-keygen couldn't sign in with {}", key.display());
-    }
-    String::from_utf8(output.stdout).context("ssh-keygen's signature isn't text")
 }
