@@ -15,6 +15,7 @@ pub mod redact;
 pub mod redo;
 pub mod release;
 pub mod review;
+pub mod rewrite;
 pub mod shell;
 pub mod status;
 pub mod sync;

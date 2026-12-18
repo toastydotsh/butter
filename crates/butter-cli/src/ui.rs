@@ -80,6 +80,14 @@ pub fn open_repo(global: &Global) -> Result<Repo> {
             skipped.reason
         );
     }
+    for (commit, paths) in &result.left_behind {
+        eprintln!(
+            "warning: {} stays on the earlier version of the working copy, since rebasing \
+             it would conflict in {}",
+            commit_line(&repo, commit)?,
+            butter_core::merge::describe_conflicts(paths)
+        );
+    }
     Ok(repo)
 }
 
@@ -154,6 +162,41 @@ pub fn bytes(size: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+/// Paths given on the command line, relative to the current directory, as
+/// paths in the repository, with `/` between components. Empty, meaning
+/// every path, if one of them is the repository's root.
+pub fn paths_in_repo(repo: &Repo, paths: &[String]) -> Result<Vec<Vec<u8>>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let cwd = std::env::current_dir().context("finding the current directory")?;
+    let mut found = Vec::new();
+    for path in paths {
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        let joined = cwd.join(path);
+        for component in joined.components() {
+            match component {
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::Normal(part) => parts.push(part),
+                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            }
+        }
+        let absolute: std::path::PathBuf = std::iter::once(std::ffi::OsStr::new("/"))
+            .chain(parts)
+            .collect();
+        let relative = absolute
+            .strip_prefix(repo.root())
+            .with_context(|| format!("{path} is outside the repository"))?;
+        if relative.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        found.push(relative.as_os_str().as_bytes().to_vec());
+    }
+    Ok(found)
 }
 
 pub fn printable_path(path: &[u8]) -> String {

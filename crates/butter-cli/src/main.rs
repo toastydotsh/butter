@@ -19,11 +19,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Abandon(commands::rewrite::AbandonArgs),
+    Absorb(commands::rewrite::AbsorbArgs),
     Agents(commands::agents::Args),
     Bookmark(commands::bookmark::Args),
     Clone(commands::sync::CloneArgs),
     Describe(commands::describe::Args),
     Diff(commands::diff::Args),
+    Edit(commands::rewrite::EditArgs),
     Fetch(commands::sync::FetchArgs),
     Gc(commands::gc::Args),
     Hook(commands::hook::Args),
@@ -36,6 +39,7 @@ enum Command {
     Op(commands::op::Args),
     Peek(commands::peek::Args),
     Push(commands::sync::PushArgs),
+    Rebase(commands::rewrite::RebaseArgs),
     Redact(commands::redact::RedactArgs),
     Redo(commands::redo::Args),
     Release(commands::release::Args),
@@ -43,6 +47,7 @@ enum Command {
     RemoveFile(commands::redact::RemoveFileArgs),
     Review(commands::review::Args),
     Shell(commands::shell::Args),
+    Squash(commands::rewrite::SquashArgs),
     Status(commands::status::Args),
     Timeline(commands::timeline::Args),
     Trust(commands::trust::Args),
@@ -57,11 +62,14 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Abandon(args) => commands::rewrite::abandon(&cli.global, args),
+        Command::Absorb(args) => commands::rewrite::absorb(&cli.global, args),
         Command::Agents(args) => commands::agents::run(&cli.global, args),
         Command::Bookmark(args) => commands::bookmark::run(&cli.global, args),
         Command::Clone(args) => commands::sync::clone(&cli.global, args),
         Command::Describe(args) => commands::describe::run(&cli.global, args),
         Command::Diff(args) => commands::diff::run(&cli.global, args),
+        Command::Edit(args) => commands::rewrite::edit(&cli.global, args),
         Command::Fetch(args) => commands::sync::fetch(&cli.global, args),
         Command::Gc(args) => commands::gc::run(&cli.global, args),
         Command::Hook(args) => commands::hook::run(&cli.global, args),
@@ -74,6 +82,7 @@ fn main() -> ExitCode {
         Command::Op(args) => commands::op::run(&cli.global, args),
         Command::Peek(args) => commands::peek::run(&cli.global, args),
         Command::Push(args) => commands::sync::push(&cli.global, args),
+        Command::Rebase(args) => commands::rewrite::rebase(&cli.global, args),
         Command::Redact(args) => commands::redact::redact(&cli.global, args),
         Command::Redo(args) => commands::redo::run(&cli.global, args),
         Command::Release(args) => commands::release::run(&cli.global, args),
@@ -81,6 +90,7 @@ fn main() -> ExitCode {
         Command::RemoveFile(args) => commands::redact::remove_file(&cli.global, args),
         Command::Review(args) => commands::review::run(&cli.global, args),
         Command::Shell(args) => commands::shell::run(args),
+        Command::Squash(args) => commands::rewrite::squash(&cli.global, args),
         Command::Status(args) => commands::status::run(&cli.global, args),
         Command::Timeline(args) => commands::timeline::run(&cli.global, args),
         Command::Trust(args) => commands::trust::run(&cli.global, args),
