@@ -1,9 +1,11 @@
 //! Asking a workspace's watcher what changed.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::protocol::{self, Request, Response};
 use super::{Token, socket_path};
@@ -11,6 +13,10 @@ use super::{Token, socket_path};
 /// Longer than a watcher waits for its cookie, so it can answer a rescan
 /// before this gives up, but short, since every command asks.
 const TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long `stop` waits for a watcher to exit: several of its ticks, for
+/// the threads it joins on the way out.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// A watcher's answer to what changed.
 #[derive(Debug, PartialEq, Eq)]
@@ -88,7 +94,31 @@ pub fn status(workspace_dir: &Path) -> Option<Status> {
     }
 }
 
-/// Asks the workspace's watcher to stop. Returns whether one was running.
+/// Asks the workspace's watcher to stop, and waits until it has, so the
+/// next command neither reaches it nor finds its lock still held. Returns
+/// whether one was running.
 pub fn stop(workspace_dir: &Path) -> bool {
-    matches!(ask(workspace_dir, &Request::Stop), Ok(Response::Stopping))
+    let Some(socket) = socket_path(workspace_dir, false) else {
+        return false;
+    };
+    let identity = socket_identity(&socket.path);
+    if !matches!(ask(workspace_dir, &Request::Stop), Ok(Response::Stopping)) {
+        return false;
+    }
+    // The watcher removes its own socket as it exits; one that differs
+    // belongs to a newer watcher.
+    let deadline = Instant::now() + STOP_WAIT;
+    while identity.is_some()
+        && socket_identity(&socket.path) == identity
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// A socket file's device and inode.
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }

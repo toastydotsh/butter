@@ -161,6 +161,20 @@ fn changes_inside_butter_git_and_jj_directories_arent_listed() {
 }
 
 #[test]
+fn a_stopped_watcher_is_gone_once_stop_returns() {
+    let watched = Watched::start(None);
+    assert!(stop(&watched.workspace_dir()));
+    assert_eq!(status(&watched.workspace_dir()), None);
+    // Its lock is free too, so a new watcher can start right away.
+    let second = spawn(&watched.root, None);
+    wait_for_watcher(&watched.root);
+    let mut watched = watched;
+    watched.watcher.take().unwrap().join().unwrap().unwrap();
+    assert!(stop(&watched.workspace_dir()));
+    second.join().unwrap().unwrap();
+}
+
+#[test]
 fn only_one_watcher_watches_a_workspace() {
     let watched = Watched::start(None);
     let second = spawn(&watched.root, None);

@@ -135,6 +135,7 @@ pub fn scan(store: &Store, root: &Path, previous: State, rebuild: bool) -> Resul
     let (mut found, mut skipped) = walk(root, None)?;
 
     let seen: HashSet<&[u8]> = found.iter().map(|file| file.path.as_slice()).collect();
+    let inodes = inodes(&found);
     let mut still_tracked = Vec::new();
     let mut removed = Vec::new();
     for path in previous
@@ -142,7 +143,7 @@ pub fn scan(store: &Store, root: &Path, previous: State, rebuild: bool) -> Resul
         .keys()
         .filter(|path| !seen.contains(path.as_slice()))
     {
-        match stat_tracked(root, path)? {
+        match stat_tracked(root, path, &inodes)? {
             Some(file) => still_tracked.push(file),
             None => removed.push(path.clone()),
         }
@@ -224,10 +225,11 @@ pub fn scan_scope(
         known.extend(previous.under(path)?);
     }
     let seen: HashSet<Vec<u8>> = found.iter().map(|file| file.path.clone()).collect();
+    let inodes = inodes(&found);
     let mut still_tracked = Vec::new();
     let mut removed = Vec::new();
     for path in known.keys().filter(|path| !seen.contains(*path)) {
-        match stat_tracked(root, path)? {
+        match stat_tracked(root, path, &inodes)? {
             Some(file) => still_tracked.push(file),
             None => removed.push(path.clone()),
         }
@@ -316,7 +318,7 @@ pub fn scan_scope(
             if scope.covers(&path) {
                 continue;
             }
-            match stat_tracked(root, &path)? {
+            match stat_tracked(root, &path, &inodes)? {
                 Some(found) => still_tracked.push(found),
                 None => removed.push(path.clone()),
             }
@@ -476,16 +478,44 @@ fn store_files(store: &Store, root: &Path, files: Vec<Found>) -> Result<Vec<Upda
 
 /// Looks up a tracked file that the walk didn't find, either because an
 /// ignore rule now matches it or because it's gone.
-fn stat_tracked(root: &Path, path: &[u8]) -> Result<Option<Found>> {
+///
+/// A filesystem that ignores case or Unicode normalization, as macOS's do
+/// by default, still finds a file renamed from `readme.md` to `README.md`
+/// under its old name. So a file the walk found under another name, among
+/// `found_inodes`, counts only if its directory lists it by this exact name.
+fn stat_tracked(root: &Path, path: &[u8], found_inodes: &HashSet<u64>) -> Result<Option<Found>> {
     if !parents_are_directories(root, path)? {
         return Ok(None);
     }
     let full_path = root.join(OsStr::from_bytes(path));
     match fs::symlink_metadata(&full_path) {
+        Ok(metadata) if found_inodes.contains(&metadata.ino()) && !is_listed(&full_path)? => {
+            Ok(None)
+        }
         Ok(metadata) => Ok(describe(path.to_vec(), &metadata)),
         Err(err) if is_missing(&err) => Ok(None),
         Err(err) => Err(io_error(format!("reading {}", full_path.display()))(err)),
     }
+}
+
+/// The inodes of the files a walk found.
+fn inodes(found: &[Found]) -> HashSet<u64> {
+    found.iter().map(|file| file.inode).collect()
+}
+
+/// Whether `path`'s directory lists it under exactly its name, byte for
+/// byte.
+fn is_listed(path: &Path) -> Result<bool> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    for entry in fs::read_dir(dir).map_err(io_error(format!("reading {}", dir.display())))? {
+        let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        if entry.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether every directory above `path` is a real directory rather than a
@@ -1069,6 +1099,29 @@ mod tests {
                 .files
                 .contains_key(b"tracked/ignored.log".as_slice())
         );
+    }
+
+    /// A filesystem that ignores case or Unicode normalization still finds
+    /// a renamed file under its old name, which mustn't stay tracked.
+    #[test]
+    fn a_file_renamed_to_an_equivalent_name_is_tracked_under_the_new_one_only() {
+        let nfc = "caf\u{e9}.txt";
+        let nfd = "cafe\u{301}.txt";
+        for (from, to) in [("readme.md", "README.md"), (nfc, nfd)] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = Repo::init(dir.path(), None).unwrap();
+            let root = dir.path();
+            write(root, from, "contents");
+            let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+            fs::rename(root.join(from), root.join(to)).unwrap();
+
+            let full = rescan(&repo, previous.clone());
+            let paths: Vec<&[u8]> = full.files.keys().map(Vec::as_slice).collect();
+            assert_eq!(paths, [to.as_bytes()], "{from} renamed to {to}");
+            let partial = partial_scan(repo.store(), root, previous, scope(&[from, to])).unwrap();
+            assert_eq!(partial.files, full.files, "{from} renamed to {to}");
+            assert_eq!(partial.tree_id, full.tree_id);
+        }
     }
 
     #[test]
