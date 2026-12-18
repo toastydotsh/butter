@@ -744,9 +744,11 @@ descendants, which nothing depends on, since sync uses bookmarks.
   whether it ignores Unicode normalization, as APFS does even when it's
   case-sensitive, and folds names the way Unicode's canonical caseless
   matching does, so `ß` matches `SS` and `é` matches `e` with a combining
-  accent. A filesystem whose own tables differ, such as one that folds
-  less, can see a collision it would have allowed, which only refuses the
-  checkout.
+  accent, and drops the code points HFS+ ignores. A filesystem whose own
+  tables differ, such as one that folds less, can see a collision it would
+  have allowed, which only refuses the checkout. The probe runs in one
+  directory, so a directory elsewhere with its own case folding, as ext4
+  allows with `chattr +F`, isn't seen.
 - Butter relies on file locks, which network filesystems such as NFS don't
   provide reliably. Repositories and workspaces must be on local disks.
 - Undo and redo read back through the operation log only as far as their
@@ -781,11 +783,12 @@ descendants, which nothing depends on, since sync uses bookmarks.
   history. Checking takes a walk of every visible commit's files, done
   again under the operation lock, stalling other workspaces' commands, if
   an operation happened between planning and removing.
-- Before signing a removal, the reviewer isn't told whether other changes'
-  timelines refer to the same contents, which the removal takes from them
-  too. The path shown comes from the journal, which anyone who can write
-  it can change; what's signed is the contents' ID, and the size and
-  findings shown are read from those contents.
+- Before signing a removal, the reviewer is told which other changes'
+  timelines hold the same contents, which the removal takes from them too,
+  but not old copies of journals kept beside them. The path shown comes
+  from the journal, which anyone who can write it can change; what's
+  signed is the contents' ID, and the size and findings shown are read
+  from those contents.
 - A removal names the repository by `.butter/repo_id`, which anyone who
   can write `.butter` can change, so records then stop counting, or start
   counting for a record copied from another repository with the same
