@@ -7,9 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "butter_cli"
+path = "src/lib.rs"
+# Its doc comments are help text, whose examples aren't Rust.
+doctest = false
+
 [[bin]]
 name = "butter"
 path = "src/main.rs"
+
+# The short name, installed with it.
+[[bin]]
+name = "btr"
+path = "src/bin/btr.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -17,11 +28,14 @@ butter-core.workspace = true
 butter-scan.workspace = true
 butter-store.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 jiff.workspace = true
 rustix = { workspace = true, features = ["process"] }
+ratatui.workspace = true
 rustls.workspace = true
 ssh-key.workspace = true
 tempfile.workspace = true
+toml_edit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true

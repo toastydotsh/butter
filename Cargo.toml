@@ -21,6 +21,7 @@ butter-scan = { path = "crates/butter-scan" }
 butter-store = { path = "crates/butter-store" }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6"
 getrandom = "0.4.4"
 ignore = "0.4.35"
 jiff = "1.1.1"
@@ -31,6 +32,8 @@ regex = "1.13.2"
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 rustix = { version = "1.1.6", features = ["fs", "system"] }
 similar = "3.3.0"
+ratatui = "0.30"
+toml_edit = "0.25"
 ssh-key = { version = "0.7.0", default-features = false, features = ["alloc", "ed25519", "p256"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
