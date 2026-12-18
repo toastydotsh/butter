@@ -79,21 +79,24 @@ fn completions_for(shell: Shell, name: &str) -> String {
     }
 }
 
-/// Completions for `butter` and `btr` in `shell`.
+/// Completions for `butter` and `btr` in `shell`: `butter`'s, registered
+/// for `btr` too, since it's the same command.
 fn completions(shell: Shell) -> String {
     match shell {
-        Shell::Bash => format!(
-            "{}\n{}",
-            generate(clap_complete::Shell::Bash, "butter"),
-            generate(clap_complete::Shell::Bash, "btr")
-        ),
+        // Only a bash with programmable completion has `complete`.
+        Shell::Bash => {
+            let generated = generate(clap_complete::Shell::Bash, "butter");
+            let both = generated.replace(" -o default butter\n", " -o default butter btr\n");
+            assert_ne!(both, generated, "bash completions register butter");
+            format!("if type complete >/dev/null 2>&1; then\n{both}fi\n")
+        }
         // `compdef` is there only once completion is set up, with
         // `compinit`; without it, there's nothing to register with.
-        Shell::Zsh => format!(
-            "if (( $+functions[compdef] )); then\n{}\n{}\nfi\n",
-            generate(clap_complete::Shell::Zsh, "butter"),
-            generate(clap_complete::Shell::Zsh, "btr")
-        ),
+        Shell::Zsh => {
+            let butter = generate(clap_complete::Shell::Zsh, "butter")
+                .replace("compdef _butter butter", "compdef _butter butter btr");
+            format!("if (( $+functions[compdef] )); then\n{butter}\nfi\n")
+        }
         // `btr` wraps `butter`, so it completes the same.
         Shell::Fish => generate(clap_complete::Shell::Fish, "butter"),
         // The wrapper names its own completer, which asks butter.
@@ -138,22 +141,31 @@ fn complete(command: &clap::Command, words: &[String]) -> Vec<(String, String)> 
     };
     let mut command = command;
     let mut positional = 0;
-    let mut skip_value = false;
+    // The flag whose value comes next, if one does.
+    let mut value_for: Option<&clap::Arg> = None;
+    let mut only_positionals = false;
     for word in before {
-        if skip_value {
-            skip_value = false;
+        if value_for.take().is_some() {
             continue;
         }
-        if word.starts_with('-') {
+        if word == "--" {
+            only_positionals = true;
+            continue;
+        }
+        if word.starts_with('-') && !only_positionals {
             // A flag that takes a value, without `=`, takes the next word.
-            skip_value = !word.contains('=')
-                && find_flag(command, word).is_some_and(|arg| arg.get_action().takes_values());
+            value_for = find_flag(command, word)
+                .filter(|arg| !word.contains('=') && arg.get_action().takes_values());
             continue;
         }
-        match command
-            .get_subcommands()
-            .find(|sub| sub.get_name() == word || sub.get_all_aliases().any(|alias| alias == word))
-        {
+        let sub = (!only_positionals)
+            .then(|| {
+                command.get_subcommands().find(|sub| {
+                    sub.get_name() == word || sub.get_all_aliases().any(|alias| alias == word)
+                })
+            })
+            .flatten();
+        match sub {
             Some(sub) => {
                 command = sub;
                 positional = 0;
@@ -171,33 +183,43 @@ fn complete(command: &clap::Command, words: &[String]) -> Vec<(String, String)> 
         })
         .unwrap_or_default()
     };
+    let values = |arg: &clap::Arg| -> Vec<(String, String)> {
+        arg.get_possible_values()
+            .into_iter()
+            .filter(|value| !value.is_hide_set())
+            .map(|value| (value.get_name().to_owned(), about(value.get_help())))
+            .collect()
+    };
     let mut found = Vec::new();
-    if skip_value {
-        return found;
-    }
-    if partial.starts_with('-') {
+    if let Some(arg) = value_for {
+        // The flag's value: its choices, if it has any.
+        found = values(arg);
+    } else if partial.starts_with('-') && !only_positionals {
         for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
             if let Some(long) = arg.get_long() {
                 found.push((format!("--{long}"), about(arg.get_help())));
             }
+            if let Some(short) = arg.get_short() {
+                found.push((format!("-{short}"), about(arg.get_help())));
+            }
         }
         found.push(("--help".to_owned(), "Print help".to_owned()));
     } else {
-        for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
-            found.push((sub.get_name().to_owned(), about(sub.get_about())));
-            for alias in sub.get_visible_aliases() {
-                found.push((alias.to_owned(), about(sub.get_about())));
+        if !only_positionals {
+            for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+                found.push((sub.get_name().to_owned(), about(sub.get_about())));
+                for alias in sub.get_visible_aliases() {
+                    found.push((alias.to_owned(), about(sub.get_about())));
+                }
             }
         }
         // The values the next positional argument can take.
         if let Some(arg) = command
             .get_positionals()
-            .filter(|arg| !arg.is_last_set())
+            .filter(|arg| only_positionals || !arg.is_last_set())
             .nth(positional)
         {
-            for value in arg.get_possible_values() {
-                found.push((value.get_name().to_owned(), about(value.get_help())));
-            }
+            found.extend(values(arg));
         }
     }
     found.retain(|(value, _)| value.starts_with(partial));
@@ -244,6 +266,11 @@ mod tests {
         // A positional argument's possible values.
         assert_eq!(values(&["hook", "setup", "co"]), ["codex"]);
         assert!(values(&["shell", "init", ""]).contains(&"nu".to_owned()));
+        // A flag's possible values, and short flags.
+        assert!(values(&["setup", "--harness", ""]).contains(&"claude-code".to_owned()));
+        assert!(values(&["describe", "-"]).contains(&"-m".to_owned()));
+        // After `--`, words aren't flags or commands.
+        assert!(values(&["--", "sta"]).is_empty());
     }
 
     #[test]
@@ -251,8 +278,12 @@ mod tests {
         let bash = integration("bash");
         assert!(bash.contains("btr() {"), "the wrapper");
         assert!(bash.contains("complete -F _butter"), "butter's completions");
-        assert!(bash.contains("_btr"), "btr's completions");
-        assert!(integration("zsh").contains("compdef _btr btr"));
+        assert!(
+            bash.contains("-o default butter btr\n"),
+            "btr's completions"
+        );
+        assert!(bash.contains("if type complete"), "{bash}");
+        assert!(integration("zsh").contains("compdef _butter butter btr"));
         assert!(integration("fish").contains("complete -c butter"));
         assert!(integration("nu").contains("nu-complete butter"));
     }

@@ -46,6 +46,8 @@ rustPlatform.buildRustPackage {
   # package's helper.
   postInstall =
     lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+      # btr is butter, so it's a link rather than a second copy.
+      ln -sf butter $out/bin/btr
       for name in butter btr; do
         installShellCompletion --cmd $name \
           --bash <($out/bin/butter shell completions bash --name $name) \

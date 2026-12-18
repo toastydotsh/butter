@@ -1,12 +1,15 @@
 # butter shell integration for nushell. It makes `butter w cd NAME`, and
 # `btr w cd NAME`, change to a workspace's directory.
-# Completes butter's commands by asking butter.
+# Completes butter's commands by asking butter. With nothing to offer, it
+# returns nothing, so nushell completes file names instead.
 def "nu-complete butter" [context: string] {
     let words = ($context | split row " " | skip 1)
-    ^butter shell complete -- ...$words | lines | each {|line|
+    let found = (^butter shell complete -- ...$words | lines | each {|line|
         let parts = ($line | split row "\t")
-        {value: $parts.0, description: ($parts | get -o 1 | default "")}
-    }
+        let description = if ($parts | length) > 1 { $parts | last } else { "" }
+        {value: ($parts | first), description: $description}
+    })
+    if ($found | is-empty) { null } else { $found }
 }
 
 def --env --wrapped butter [...args: string@"nu-complete butter"] {
