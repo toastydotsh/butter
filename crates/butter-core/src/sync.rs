@@ -4,6 +4,7 @@ pub mod auth;
 pub mod client;
 pub mod clone;
 pub mod fetch;
+pub mod large;
 pub mod push;
 pub mod redact;
 pub mod releases;

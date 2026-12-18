@@ -176,6 +176,16 @@ pub fn collect(repo: &mut Repo, keep: usize) -> Result<Collected> {
             collected.deleted_bytes += size;
         }
     }
+    // Large files: a kept tree's entry names one by the same ID.
+    for id in repo.store().list_large()? {
+        if live.contains(&id) {
+            continue;
+        }
+        if let Some(size) = repo.store().delete_large(&id)? {
+            collected.deleted_objects += 1;
+            collected.deleted_bytes += size;
+        }
+    }
     let done = random_name();
     write_mark(&repo_dir, &done)?;
     repo.set_gc_mark(Some(done));

@@ -77,6 +77,8 @@ pub struct Repo {
     /// The secret scanner for this repository's rules, made when first
     /// needed, and messages about rules it left out.
     scanner: std::sync::OnceLock<(butter_scan::Scanner, Vec<String>)>,
+    /// Which files are large files, made when first needed.
+    large_policy: std::sync::OnceLock<crate::large::Policy>,
     /// `butter gc`'s mark when this was opened, so an operation recorded
     /// after a collection ran meanwhile can be refused.
     gc_mark: Option<String>,
@@ -288,6 +290,7 @@ impl Repo {
             operation,
             view,
             scanner: std::sync::OnceLock::new(),
+            large_policy: std::sync::OnceLock::new(),
             gc_mark,
             workspace_lock: lock,
         }))
@@ -375,6 +378,12 @@ impl Repo {
             Some(_) => Ok(()),
             None => Err(Error::NotLocked(action)),
         }
+    }
+
+    /// Which files are large files, by this repository's config.
+    pub fn large_policy(&self) -> &crate::large::Policy {
+        self.large_policy
+            .get_or_init(|| crate::large::Policy::new(&self.root, &self.config.large_files))
     }
 
     /// The secret scanner: butter's default rules with this repository's
@@ -1107,6 +1116,7 @@ mod tests {
             operation: first.operation.clone(),
             view: first.view.clone(),
             scanner: std::sync::OnceLock::new(),
+            large_policy: std::sync::OnceLock::new(),
             gc_mark: None,
             workspace_lock: Some(lock_file(&dir.path().join("other.lock"), &mut || {}).unwrap()),
         };

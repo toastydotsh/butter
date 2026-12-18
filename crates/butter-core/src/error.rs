@@ -91,6 +91,8 @@ pub enum Error {
     Removed { object: ObjectId, reviewer: String },
     #[error("file contents this command stored were removed while it ran; run it again")]
     RemovedWhileRunning,
+    #[error("large file {0} isn't here yet; get it with `butter large fetch`")]
+    LargeFileMissing(String),
     #[error("`butter gc` ran while this command ran; run it again")]
     CollectedWhileRunning,
     #[error("a `butter gc` stopped partway; run `butter gc` to finish it")]

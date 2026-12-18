@@ -86,7 +86,7 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
         Some(Revert::Undo(target_id)),
         |current| {
             // Under the operation lock, so no removal comes in between.
-            crate::removal::check_trees(&repo_dir, &restored)?;
+            crate::removal::check_checkouts(&repo_dir, &restored)?;
             reverse(current, &after, &before, &target_id, &repo_dir)
         },
     )
@@ -117,7 +117,7 @@ pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
         Some(Revert::Redo(undo_id)),
         |current| {
             // Under the operation lock, so no removal comes in between.
-            crate::removal::check_trees(&repo_dir, &restored)?;
+            crate::removal::check_checkouts(&repo_dir, &restored)?;
             reverse(current, &after, &before, &undo_id, &repo_dir)
         },
     )
@@ -195,16 +195,21 @@ fn is_revertible(operation: &Operation, workspace: &str) -> bool {
         && operation.description != working_copy::KEEP_EDITS_OPERATION
 }
 
-/// The trees going back from `after` to `before` would check out, which
-/// must all still be stored.
-fn restored_trees(repo: &Repo, before: &View, after: &View) -> Result<Vec<ObjectId>> {
-    let mut trees = Vec::new();
+/// The checkouts going back from `after` to `before` would make, from each
+/// workspace's tree to the one it gets back, whose files must be here.
+fn restored_trees(repo: &Repo, before: &View, after: &View) -> Result<Vec<(ObjectId, ObjectId)>> {
+    let mut moves = Vec::new();
     for (name, workspace) in &before.workspaces {
-        if after.workspaces.get(name) != Some(workspace) {
-            trees.push(repo.read_commit(&workspace.commit)?.tree);
+        let now = after.workspaces.get(name);
+        if now != Some(workspace) {
+            let from = match now {
+                Some(now) => repo.read_commit(&now.commit)?.tree,
+                None => crate::repo::empty_tree_id(),
+            };
+            moves.push((from, repo.read_commit(&workspace.commit)?.tree));
         }
     }
-    Ok(trees)
+    Ok(moves)
 }
 
 fn short(id: &ObjectId) -> String {

@@ -82,6 +82,18 @@ pub fn verify(repo: &Repo) -> Result<Report> {
         for entry in tree.entries() {
             if entry.kind == EntryKind::Tree {
                 pending_trees.push(entry.id);
+            } else if entry.kind.is_large() {
+                // Downloaded when a checkout needs it, so one that isn't
+                // here is fine; one that is must match its ID.
+                if seen.insert(entry.id)
+                    && store.contains_large(&entry.id)
+                    && let Err(err) = check_large(store, &entry.id)
+                {
+                    problems.push(format!(
+                        "large file {} in tree {tree_id}: {err}",
+                        String::from_utf8_lossy(&entry.name)
+                    ));
+                }
             } else if seen.insert(entry.id) && !store.contains(&entry.id) {
                 let problem = format!(
                     "file {} in tree {tree_id}: object {} is missing",
@@ -113,6 +125,14 @@ pub fn verify(repo: &Repo) -> Result<Report> {
         objects: ids.len(),
         problems,
     })
+}
+
+/// Reads a stored large file whole, checking it matches its ID.
+fn check_large(store: &butter_store::Store, id: &ObjectId) -> Result<()> {
+    let mut contents = store.open_large(id)?;
+    std::io::copy(&mut contents, &mut std::io::sink())
+        .map_err(crate::error::io_error(format!("reading large file {id}")))?;
+    Ok(contents.finish()?)
 }
 
 #[cfg(test)]

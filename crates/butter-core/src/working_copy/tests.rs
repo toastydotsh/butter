@@ -631,7 +631,14 @@ fn a_snapshot_saves_a_state_from_before_in_the_current_form() {
 /// "crashes" before saving the working-copy state.
 fn snapshot_without_saving_the_state(repo: &mut Repo) {
     let state = State::load(repo.workspace_dir()).unwrap();
-    let scan = scan::scan(repo.store(), repo.root(), state, false).unwrap();
+    let scan = scan::scan(
+        repo.store(),
+        repo.root(),
+        &crate::large::Policy::none(),
+        state,
+        false,
+    )
+    .unwrap();
     let commit_id = repo.working_copy_commit_id().unwrap();
     let editor = timeline::person(repo);
     let (operation, _, _) =
@@ -876,7 +883,14 @@ fn edits_kept_twice_are_kept_once() {
     let root = dir.path();
     let (mut repo, _, edited_on) = interrupted_undo_then_edit(root);
     let state = State::load(repo.workspace_dir()).unwrap();
-    let scan = scan::scan(repo.store(), repo.root(), state.clone(), false).unwrap();
+    let scan = scan::scan(
+        repo.store(),
+        repo.root(),
+        &crate::large::Policy::none(),
+        state.clone(),
+        false,
+    )
+    .unwrap();
     let editor = timeline::person(&repo);
     let first = keep_edits(
         &mut repo,

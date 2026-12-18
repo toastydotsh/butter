@@ -55,6 +55,9 @@ pub fn new_on(repo: &mut Repo, parent_id: ObjectId, description: String) -> Resu
     };
     let commit_id = repo.store().write(&commit)?;
 
+    // Before anything is recorded, so a checkout that can't be made never
+    // leaves the workspace waiting for it.
+    crate::removal::check_checkouts(repo.repo_dir(), &[(old.tree, parent_tree)])?;
     let workspace = repo.workspace_name().to_owned();
     let short: String = parent_id.to_hex().chars().take(8).collect();
     repo.transact(format!("new commit on {short}"), None, |view| {

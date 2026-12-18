@@ -1,0 +1,104 @@
+//! Large files: files kept outside the object store, so the history stays
+//! small. A tree entry for one has the kind `LargeFile` or
+//! `LargeExecutable`, and an ID that's the blob ID its contents would have.
+//! The contents are in the store's `large/` directory, sent to a host apart
+//! from packs, and downloaded when a checkout needs them, so a clone fetches
+//! only the large files it checks out.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use butter_store::{EntryKind, ObjectId, Tree};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use crate::config::LargeFilesConfig;
+use crate::error::Result;
+use crate::repo::Repo;
+
+/// Which files are large files.
+pub struct Policy {
+    /// Files at least this many bytes are; `None` for no threshold.
+    threshold: Option<u64>,
+    patterns: Gitignore,
+    /// Patterns left out because they don't parse.
+    pub warnings: Vec<String>,
+}
+
+impl Policy {
+    pub fn new(root: &Path, config: &LargeFilesConfig) -> Policy {
+        let mut builder = GitignoreBuilder::new(root);
+        let mut warnings = Vec::new();
+        for pattern in &config.patterns {
+            if let Err(err) = builder.add_line(None, pattern) {
+                warnings.push(format!("left out large file pattern {pattern:?}: {err}"));
+            }
+        }
+        let patterns = builder.build().unwrap_or_else(|err| {
+            warnings.push(format!("left out the large file patterns: {err}"));
+            Gitignore::empty()
+        });
+        Policy {
+            threshold: (config.threshold_mib > 0)
+                .then(|| config.threshold_mib.saturating_mul(1 << 20)),
+            patterns,
+            warnings,
+        }
+    }
+
+    /// No file is a large file.
+    pub fn none() -> Policy {
+        Policy {
+            threshold: None,
+            patterns: Gitignore::empty(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Whether a regular file at `path`, relative to the root, of `size`
+    /// bytes, is a large file.
+    pub fn is_large(&self, path: &[u8], size: u64) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+
+        if self.threshold.is_some_and(|threshold| size >= threshold) {
+            return true;
+        }
+        let path = Path::new(std::ffi::OsStr::from_bytes(path));
+        self.patterns
+            .matched_path_or_any_parents(path, false)
+            .is_ignore()
+    }
+}
+
+/// A large file a tree has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LargeFile {
+    pub path: Vec<u8>,
+    pub id: ObjectId,
+}
+
+/// The large files in `tree`, every one, or only the ones not stored here.
+pub fn in_tree(repo: &Repo, tree: &ObjectId, only_missing: bool) -> Result<Vec<LargeFile>> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![(Vec::new(), *tree)];
+    while let Some((prefix, id)) = pending.pop() {
+        let tree: Tree = repo.store().read(&id)?;
+        for entry in tree.entries() {
+            let mut path = prefix.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&entry.name);
+            if entry.kind == EntryKind::Tree {
+                pending.push((path, entry.id));
+            } else if entry.kind.is_large()
+                && (!only_missing || !repo.store().contains_large(&entry.id))
+                && seen.insert(entry.id)
+            {
+                found.push(LargeFile { path, id: entry.id });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}

@@ -21,6 +21,7 @@ use rustix::io::Errno;
 use super::state::{FileState, PreviousState, State};
 use crate::config::OVERRIDE_CONFIG_FILE;
 use crate::error::{Error, Result, io_error};
+use crate::large::Policy;
 use crate::tree::{MAX_DEPTH, MAX_PATH_LEN};
 
 /// Files modified this close to a scan may change again within the
@@ -130,7 +131,13 @@ impl Scope {
 /// changed, so a scan of an unchanged working copy costs one `lstat` per file.
 /// `rebuild` rebuilds them anyway, from every file, in case the saved tree
 /// drifted from the saved files.
-pub fn scan(store: &Store, root: &Path, previous: State, rebuild: bool) -> Result<Scan> {
+pub fn scan(
+    store: &Store,
+    root: &Path,
+    policy: &Policy,
+    previous: State,
+    rebuild: bool,
+) -> Result<Scan> {
     let time_ns = now_ns();
     let (mut found, mut skipped) = walk(root, None)?;
 
@@ -151,7 +158,7 @@ pub fn scan(store: &Store, root: &Path, previous: State, rebuild: bool) -> Resul
     drop(seen);
     found.extend(still_tracked);
     share_links(&mut found);
-    leave_out_large(root, &mut found, &mut skipped);
+    sort_by_size(policy, root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns.saturating_sub(RACY_WINDOW_NS);
     let (candidates, relinked) = to_read(found, &previous.files, racy_after);
@@ -213,6 +220,7 @@ pub struct Changes {
 pub fn scan_scope(
     store: &Store,
     root: &Path,
+    policy: &Policy,
     previous: &impl PreviousState,
     scope: Scope,
 ) -> Result<Changes> {
@@ -327,7 +335,7 @@ pub fn scan_scope(
     }
     found.extend(still_tracked);
     share_links(&mut found);
-    leave_out_large(root, &mut found, &mut skipped);
+    sort_by_size(policy, root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns().saturating_sub(RACY_WINDOW_NS);
     let (candidates, relinked) = to_read(found, &known, racy_after);
@@ -388,14 +396,20 @@ fn share_links(found: &mut [Found]) {
     }
 }
 
-/// Leaves out files too large to store, noting why.
-fn leave_out_large(root: &Path, found: &mut Vec<Found>, skipped: &mut Vec<Skipped>) {
-    found.retain(|file| {
+/// Marks the files `policy` says are large files as such, and leaves out
+/// other files too large to store as blobs, noting why.
+fn sort_by_size(policy: &Policy, root: &Path, found: &mut Vec<Found>, skipped: &mut Vec<Skipped>) {
+    found.retain_mut(|file| {
+        let regular = matches!(file.kind, EntryKind::File | EntryKind::Executable);
+        if regular && policy.is_large(&file.path, file.size) {
+            file.kind = file.kind.with_large(true);
+            return true;
+        }
         let fits = file.size <= MAX_BLOB_SIZE;
         if !fits {
             skipped.push(Skipped {
                 path: root.join(OsStr::from_bytes(&file.path)),
-                reason: "it's larger than 4 GiB",
+                reason: "it's larger than 4 GiB; make it a large file in `[large_files]`",
             });
         }
         fits
@@ -599,6 +613,7 @@ fn store_contents(store: &Store, path: &Path, kind: EntryKind) -> Result<Option<
     };
     Ok(match contents {
         Contents::Symlink(target) => Some(store.write_blob(target.as_bytes())?),
+        Contents::File(file) if kind.is_large() => Some(store.write_large_from(file)?),
         Contents::File(file) => Some(store.write_blob_from(file)?),
         Contents::Gone => None,
     })
@@ -1013,7 +1028,7 @@ mod tests {
 
     /// The state a full scan from `previous` leaves.
     fn rescan(repo: &Repo, previous: State) -> State {
-        let scan = scan(repo.store(), repo.root(), previous, false).unwrap();
+        let scan = scan(repo.store(), repo.root(), &Policy::none(), previous, false).unwrap();
         State {
             commit_id: ObjectId::ROOT,
             tree_id: scan.tree_id,
@@ -1030,7 +1045,7 @@ mod tests {
     }
 
     fn partial_scan(store: &Store, root: &Path, previous: State, scope: Scope) -> Result<Applied> {
-        let changes = scan_scope(store, root, &previous, scope)?;
+        let changes = scan_scope(store, root, &Policy::none(), &previous, scope)?;
         let mut files = previous.files;
         for (path, change) in changes.files {
             match change {
@@ -1074,7 +1089,7 @@ mod tests {
         symlink("keep.txt", root.join("link")).unwrap();
         write(root, "tracked/ignored.log", "tracked, and edited");
 
-        let full = scan(repo.store(), root, previous.clone(), false).unwrap();
+        let full = scan(repo.store(), root, &Policy::none(), previous.clone(), false).unwrap();
         let partial = partial_scan(
             repo.store(),
             root,
@@ -1290,7 +1305,14 @@ mod tests {
         let index = crate::working_copy::StateIndex::open(workspace)
             .unwrap()
             .unwrap();
-        let changes = scan_scope(repo.store(), repo.root(), &index, scope(paths)).unwrap();
+        let changes = scan_scope(
+            repo.store(),
+            repo.root(),
+            &Policy::none(),
+            &index,
+            scope(paths),
+        )
+        .unwrap();
         let tree = changes.tree_id;
         index
             .save(

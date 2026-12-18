@@ -137,9 +137,21 @@ fn snapshot_watched(
     // looking each one up.
     let changes = if scope.len() > MANY_PATHS {
         let whole = State::load(repo.workspace_dir())?;
-        scan::scan_scope(repo.store(), repo.root(), &whole, scope)?
+        scan::scan_scope(
+            repo.store(),
+            repo.root(),
+            repo.large_policy(),
+            &whole,
+            scope,
+        )?
     } else {
-        scan::scan_scope(repo.store(), repo.root(), &index, scope)?
+        scan::scan_scope(
+            repo.store(),
+            repo.root(),
+            repo.large_policy(),
+            &index,
+            scope,
+        )?
     };
     let commit_id = index.commit_id;
     let (operation, new_commit_id, events) =
@@ -326,7 +338,13 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
     }
     let previous_commit = state.commit_id;
     let previous_tree = state.tree_id;
-    let scan = scan::scan(repo.store(), repo.root(), state, rebuild)?;
+    let scan = scan::scan(
+        repo.store(),
+        repo.root(),
+        repo.large_policy(),
+        state,
+        rebuild,
+    )?;
 
     let edited = scan.tree_id != previous_tree;
     let unfinished = previous_commit != commit_id

@@ -219,9 +219,15 @@ fn wait_for_watcher(root: &Path) {
 fn fully_scanned(repo: &Repo) -> butter_store::ObjectId {
     let empty =
         crate::working_copy::State::new(butter_store::ObjectId::ROOT, butter_store::ObjectId::ROOT);
-    crate::working_copy::scan::scan(repo.store(), repo.root(), empty, false)
-        .unwrap()
-        .tree_id
+    crate::working_copy::scan::scan(
+        repo.store(),
+        repo.root(),
+        &crate::large::Policy::none(),
+        empty,
+        false,
+    )
+    .unwrap()
+    .tree_id
 }
 
 #[test]

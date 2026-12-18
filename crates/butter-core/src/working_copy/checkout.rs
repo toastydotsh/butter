@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -138,10 +138,21 @@ fn write_file(
 ) -> Result<(Vec<u8>, FileState)> {
     let (parent, name) = split_parent(path);
     let dir = open_dir(root_dir, parent, true)?.expect("open_dir creates directories");
-    let contents = store.read_blob(&entry.id)?;
     let tmp_name = random_name();
-    write_tmp(tmp_dir, &tmp_name, entry.kind, &contents)
-        .map_err(|err| checkout_error(path, "write", err))?;
+    if entry.kind.is_large() {
+        let mut contents = store.open_large(&entry.id)?;
+        let written = write_tmp_from(tmp_dir, &tmp_name, entry.kind, &mut contents)
+            .map_err(|err| checkout_error(path, "write", err))
+            .and_then(|()| Ok(contents.finish()?));
+        if let Err(err) = written {
+            let _ = rustix::fs::unlinkat(tmp_dir, &tmp_name, AtFlags::empty());
+            return Err(err);
+        }
+    } else {
+        let contents = store.read_blob(&entry.id)?;
+        write_tmp(tmp_dir, &tmp_name, entry.kind, &contents)
+            .map_err(|err| checkout_error(path, "write", err))?;
+    }
     if let Err(err) = rustix::fs::renameat(tmp_dir, &tmp_name, &dir, OsStr::from_bytes(name)) {
         let _ = rustix::fs::unlinkat(tmp_dir, &tmp_name, AtFlags::empty());
         return Err(checkout_error(path, "replace", err));
@@ -239,6 +250,12 @@ fn preflight(
                     &change.path,
                     "check out",
                     "invalid symlink target",
+                ));
+            }
+        } else if entry.kind.is_large() {
+            if !store.contains_large(&entry.id) {
+                return Err(Error::LargeFileMissing(
+                    String::from_utf8_lossy(&change.path).into_owned(),
                 ));
             }
         } else if !store.contains(&entry.id) {
@@ -382,8 +399,11 @@ fn read_on_disk(
         return Ok(None);
     };
     let name = OsStr::from_bytes(name);
-    let contents = match file_type {
-        FileType::Symlink => rustix::fs::readlinkat(&dir, name, Vec::new())?.into_bytes(),
+    let id = match file_type {
+        FileType::Symlink => {
+            let target = rustix::fs::readlinkat(&dir, name, Vec::new())?.into_bytes();
+            ObjectId::hash(ObjectKind::Blob, &target)
+        }
         FileType::RegularFile => {
             let fd = rustix::fs::openat(
                 &dir,
@@ -391,13 +411,15 @@ fn read_on_disk(
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             )?;
-            let mut contents = Vec::new();
-            File::from(fd).read_to_end(&mut contents)?;
-            contents
+            // Hashed as it's read, since a large file may not fit in memory.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(ObjectKind::Blob.name().as_bytes());
+            hasher.update(&[0]);
+            io::copy(&mut File::from(fd), &mut hasher)?;
+            ObjectId::from_bytes(*hasher.finalize().as_bytes())
         }
         _ => return Ok(None),
     };
-    let id = ObjectId::hash(ObjectKind::Blob, &contents);
     Ok(Some((file_type == FileType::Symlink, id)))
 }
 
@@ -558,11 +580,18 @@ fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> i
         rustix::fs::symlinkat(OsStr::from_bytes(contents), dir, name)?;
         return Ok(());
     }
-    let mode = if kind == EntryKind::Executable {
-        0o777
-    } else {
-        0o666
-    };
+    write_tmp_from(dir, name, kind, &mut &*contents)
+}
+
+/// Writes a regular file from `contents`, as it's read, such as a large
+/// file's.
+fn write_tmp_from(
+    dir: &impl AsFd,
+    name: &str,
+    kind: EntryKind,
+    contents: &mut impl Read,
+) -> io::Result<()> {
+    let mode = if kind.is_executable() { 0o777 } else { 0o666 };
     let fd = rustix::fs::openat(
         dir,
         name,
@@ -570,7 +599,7 @@ fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> i
         Mode::from_raw_mode(mode),
     )?;
     let mut file = File::from(fd);
-    file.write_all(contents)?;
+    io::copy(contents, &mut file)?;
     if written_files_synced() {
         file.sync_all()?;
     }

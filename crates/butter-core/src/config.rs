@@ -22,10 +22,12 @@ pub const OVERRIDE_CONFIG_FILE: &str = ".butter.override.toml";
 /// What the IDs of secret rules from a repository's config files start with.
 pub const PROJECT_RULE_PREFIX: &str = "project:";
 
-/// Tables a shared project config may set. Everything else, such as `[user]`
-/// and trust settings, is personal, so a project can't change who you are or
-/// what you trust. New tables are personal until they're added here.
-const SHARED_TABLES: [&str; 1] = ["secrets"];
+/// Tables a shared project config may set: secret rules, which only add,
+/// and which files are large files, which is the project's to decide.
+/// Everything else, such as `[user]` and trust settings, is personal, so a
+/// project can't change who you are or what you trust. New tables are
+/// personal until they're added here.
+const SHARED_TABLES: [&str; 2] = ["secrets", "large_files"];
 
 /// Tables only the global config can set. Experimental features are opt-in
 /// per person, not per directory or project.
@@ -43,6 +45,29 @@ pub struct Config {
     pub secrets: SecretsConfig,
     pub sync: SyncConfig,
     pub watch: WatchConfig,
+    pub large_files: LargeFilesConfig,
+}
+
+/// Which files are kept as large files: outside the object store, sent to
+/// hosts apart from packs, and downloaded when a checkout needs them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LargeFilesConfig {
+    /// Files at least this large, in MiB, are large files; 0 means none are
+    /// by size. Defaults to 8.
+    pub threshold_mib: u64,
+    /// Paths that are always large files, in `.gitignore`'s syntax, such as
+    /// `*.psd`.
+    pub patterns: Vec<String>,
+}
+
+impl Default for LargeFilesConfig {
+    fn default() -> Self {
+        LargeFilesConfig {
+            threshold_mib: 8,
+            patterns: Vec::new(),
+        }
+    }
 }
 
 /// The filesystem watcher, which makes snapshots faster and records edits

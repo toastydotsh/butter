@@ -170,26 +170,26 @@ pub(crate) fn check_reused(repo: &Repo, reused: &[ObjectId]) -> Result<()> {
     Ok(())
 }
 
-/// Fails if checking out any of `trees` would need contents that were
-/// removed, so an operation never moves a workspace to files it can't
-/// write. Call it under the operation lock, so no removal comes between the
-/// check and the operation; the error is [`explain`]ed after.
-pub(crate) fn check_trees(repo_dir: &Path, trees: &[ObjectId]) -> Result<()> {
+/// Fails if checking out any of `moves`, each from the tree on disk to
+/// another, would need contents that were removed or large files that
+/// aren't here, so an operation never moves a workspace to files it can't
+/// write. Only the files a move changes are looked at. Call it under the
+/// operation lock, so no removal comes between the check and the operation;
+/// a removal's error is [`explain`]ed after.
+pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -> Result<()> {
     let recorded = recorded(repo_dir)?;
-    if recorded.is_empty() {
-        return Ok(());
-    }
     let store = Store::open(&repo_dir.join("store"));
-    let mut seen = HashSet::new();
-    let mut pending = trees.to_vec();
-    while let Some(tree_id) = pending.pop() {
-        if !seen.insert(tree_id) {
-            continue;
-        }
-        let tree: Tree = store.read(&tree_id)?;
-        for entry in tree.entries() {
-            if entry.kind == EntryKind::Tree {
-                pending.push(entry.id);
+    for (from, to) in moves {
+        for change in crate::diff::diff_trees(&store, from, to)? {
+            let Some(entry) = change.after else {
+                continue;
+            };
+            if entry.kind.is_large() {
+                if !store.contains_large(&entry.id) {
+                    return Err(Error::LargeFileMissing(
+                        String::from_utf8_lossy(&change.path).into_owned(),
+                    ));
+                }
             } else if recorded.contains(&entry.id) && !store.contains(&entry.id) {
                 return Err(StoreError::NotFound(entry.id).into());
             }
@@ -489,6 +489,10 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             let Some(entry) = change.after else {
                 continue;
             };
+            // Large files are kept apart, and never scanned.
+            if entry.kind.is_large() {
+                continue;
+            }
             if !seen.insert(entry.id) || !repo.store().contains(&entry.id) {
                 continue;
             }
