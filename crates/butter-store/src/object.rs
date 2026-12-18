@@ -58,13 +58,19 @@ pub trait StoredObject: Sized {
 }
 
 /// The kinds of tree entries. They match the file modes Git supports, so
-/// butter history can always be converted to Git.
+/// butter history can always be converted to Git; a large file converts to
+/// a Git LFS pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     File,
     Executable,
     Symlink,
     Tree,
+    /// A file whose contents are kept outside the object store, and sent
+    /// and fetched apart from packs. Its ID is the blob ID its contents
+    /// would have.
+    LargeFile,
+    LargeExecutable,
 }
 
 impl EntryKind {
@@ -74,6 +80,8 @@ impl EntryKind {
             Self::Executable => 2,
             Self::Symlink => 3,
             Self::Tree => 4,
+            Self::LargeFile => 5,
+            Self::LargeExecutable => 6,
         }
     }
 
@@ -83,8 +91,32 @@ impl EntryKind {
             2 => Self::Executable,
             3 => Self::Symlink,
             4 => Self::Tree,
+            5 => Self::LargeFile,
+            6 => Self::LargeExecutable,
             _ => return None,
         })
+    }
+
+    /// Whether the entry's contents are a large file's, outside the object
+    /// store.
+    pub fn is_large(self) -> bool {
+        matches!(self, Self::LargeFile | Self::LargeExecutable)
+    }
+
+    /// Whether the file is executable.
+    pub fn is_executable(self) -> bool {
+        matches!(self, Self::Executable | Self::LargeExecutable)
+    }
+
+    /// This kind of file kept as a large file, or not.
+    pub fn with_large(self, large: bool) -> Self {
+        match (self, large) {
+            (Self::File | Self::LargeFile, true) => Self::LargeFile,
+            (Self::Executable | Self::LargeExecutable, true) => Self::LargeExecutable,
+            (Self::LargeFile, false) => Self::File,
+            (Self::LargeExecutable, false) => Self::Executable,
+            (kind, _) => kind,
+        }
     }
 }
 

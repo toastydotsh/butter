@@ -101,6 +101,8 @@ struct Staging {
 
 pub struct Store {
     objects_dir: PathBuf,
+    /// Large files' contents, uncompressed, at `large/<2 hex digits>/<rest>`.
+    large_dir: PathBuf,
     tmp_dir: PathBuf,
     staging: Mutex<Option<Staging>>,
     /// Objects written since the last flush, and where they wait in `tmp/`.
@@ -124,6 +126,7 @@ impl Store {
     pub fn open(path: &Path) -> Self {
         Self {
             objects_dir: path.join("objects"),
+            large_dir: path.join("large"),
             tmp_dir: path.join("tmp"),
             staging: Mutex::new(None),
             staged: Mutex::new(HashMap::new()),
@@ -161,6 +164,128 @@ impl Store {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             reused.push(id);
+        }
+    }
+
+    fn large_path(&self, id: &ObjectId) -> PathBuf {
+        let hex = id.to_hex();
+        self.large_dir.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Whether a large file's contents are stored here.
+    pub fn contains_large(&self, id: &ObjectId) -> bool {
+        self.large_path(id).is_file()
+    }
+
+    /// Stores a large file's contents from `reader`, as they are, durably,
+    /// and returns their ID: the blob ID the same contents would have.
+    pub fn write_large_from(&self, mut reader: impl Read) -> Result<ObjectId> {
+        let tmp = self
+            .staging_dir()?
+            .join(format!("large-{}", random_suffix()));
+        let result = (|| -> Result<ObjectId> {
+            let context = || format!("writing {}", tmp.display());
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(io_error(context()))?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(ObjectKind::Blob.name().as_bytes());
+            hasher.update(&[0]);
+            let mut buffer = vec![0; 1 << 20];
+            loop {
+                let read = match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(io_error("reading a large file to store")(err)),
+                };
+                hasher.update(&buffer[..read]);
+                file.write_all(&buffer[..read])
+                    .map_err(io_error(context()))?;
+            }
+            file.sync_all().map_err(io_error(context()))?;
+            Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
+        })();
+        let id = match result {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
+        if self.contains_large(&id) {
+            let _ = fs::remove_file(&tmp);
+            self.note_reused(ObjectKind::Blob, id);
+            return Ok(id);
+        }
+        let path = self.large_path(&id);
+        let dir = path.parent().expect("large paths have a parent");
+        fs::create_dir_all(dir).map_err(io_error(format!("creating {}", dir.display())))?;
+        fs::rename(&tmp, &path).map_err(io_error(format!("storing large file {id}")))?;
+        sync_dir(dir).map_err(io_error(format!("syncing {}", dir.display())))?;
+        Ok(id)
+    }
+
+    /// Opens a large file's stored contents. A reader checks them against
+    /// the ID with [`LargeReader::finish`].
+    pub fn open_large(&self, id: &ObjectId) -> Result<LargeReader> {
+        let path = self.large_path(id);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::NotFound(*id));
+            }
+            Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+        };
+        let size = file
+            .metadata()
+            .map_err(io_error(format!("reading {}", path.display())))?
+            .len();
+        Ok(LargeReader::new(*id, size, Box::new(file)))
+    }
+
+    /// The IDs of every large file stored here.
+    pub fn list_large(&self) -> Result<Vec<ObjectId>> {
+        let context = || format!("listing {}", self.large_dir.display());
+        let dirs = match fs::read_dir(&self.large_dir) {
+            Ok(dirs) => dirs,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(io_error(context())(err)),
+        };
+        let mut ids = Vec::new();
+        for dir in dirs {
+            let dir = dir.map_err(io_error(context()))?;
+            let prefix = dir.file_name();
+            for file in fs::read_dir(dir.path()).map_err(io_error(context()))? {
+                let file = file.map_err(io_error(context()))?;
+                let hex = format!(
+                    "{}{}",
+                    prefix.to_string_lossy(),
+                    file.file_name().to_string_lossy()
+                );
+                if let Some(id) = ObjectId::from_hex(&hex) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Deletes a stored large file, for garbage collection. Returns its
+    /// size, or `None` if it was already gone.
+    pub fn delete_large(&self, id: &ObjectId) -> Result<Option<u64>> {
+        let path = self.large_path(id);
+        let size = match fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(Some(size)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_error(format!("removing large file {id}"))(err)),
         }
     }
 
@@ -741,6 +866,56 @@ fn claim_abandoned(path: &Path) -> io::Result<Option<Claim>> {
             Ok((age > UNLOCKED_STAGING_GRACE).then_some(Claim::Unlocked))
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Reads a large file's contents, and checks they match the ID once read.
+pub struct LargeReader {
+    id: ObjectId,
+    size: u64,
+    inner: Box<dyn Read + Send>,
+    hasher: blake3::Hasher,
+}
+
+impl LargeReader {
+    /// Reads `inner`, which should hold the large file `id`, of `size`
+    /// bytes.
+    pub fn new(id: ObjectId, size: u64, inner: Box<dyn Read + Send>) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(ObjectKind::Blob.name().as_bytes());
+        hasher.update(&[0]);
+        Self {
+            id,
+            size,
+            inner,
+            hasher,
+        }
+    }
+
+    /// The size the stored file has.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Fails unless everything read so far, which must be everything,
+    /// matches the ID.
+    pub fn finish(self) -> Result<()> {
+        if ObjectId::from_bytes(*self.hasher.finalize().as_bytes()) == self.id {
+            Ok(())
+        } else {
+            Err(StoreError::Corrupt {
+                id: self.id,
+                reason: "its contents don't match its ID".to_owned(),
+            })
+        }
+    }
+}
+
+impl Read for LargeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.hasher.update(&buf[..read]);
+        Ok(read)
     }
 }
 

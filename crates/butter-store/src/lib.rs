@@ -14,5 +14,5 @@ pub use object::{
     Agent, Commit, EntryKind, Operation, Revert, Signature, StoredObject, Timestamp, Tree,
     TreeEntry, View, Workspace,
 };
-pub use store::{Store, StoreError};
+pub use store::{LargeReader, Store, StoreError};
 pub use timeline::{Actor, Event, EventKind, Finding};
