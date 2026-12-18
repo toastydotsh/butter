@@ -95,7 +95,11 @@ pub fn open_repo_to_read(global: &Global) -> Result<Repo> {
 }
 
 pub fn short_change_id(commit: &Commit) -> String {
-    commit.change_id.to_letters()[..SHORT_ID_LEN].to_owned()
+    short_change(&commit.change_id)
+}
+
+pub fn short_change(change: &butter_store::ChangeId) -> String {
+    change.to_letters()[..SHORT_ID_LEN].to_owned()
 }
 
 pub fn short_commit_id(id: &ObjectId) -> String {

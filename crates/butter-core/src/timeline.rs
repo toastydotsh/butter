@@ -677,6 +677,25 @@ fn encode_records(events: &[Event]) -> Vec<u8> {
     records
 }
 
+/// The changes that have a timeline journal here.
+pub(crate) fn changes_with_timelines(repo: &Repo) -> Result<Vec<ChangeId>> {
+    let dir = repo.repo_dir().join(JOURNAL_DIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(io_error(format!("reading {}", dir.display()))(err)),
+    };
+    let mut changes = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        if let Some(change) = entry.file_name().to_str().and_then(ChangeId::from_letters) {
+            changes.push(change);
+        }
+    }
+    changes.sort();
+    Ok(changes)
+}
+
 /// Every event in a change's timeline, oldest first. A damaged record and
 /// everything after it are left out.
 pub fn events(repo: &Repo, change: &ChangeId) -> Result<Vec<Event>> {

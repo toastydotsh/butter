@@ -361,3 +361,21 @@ fn a_reviewer_removes_a_leftover_large_file() {
     let error = repo.butter_fails(&["undo"]);
     assert!(error.contains("removed by Test User"), "{error}");
 }
+
+#[test]
+fn a_removal_plan_names_other_changes_whose_timelines_hold_the_contents() {
+    let repo = TestRepo::new();
+    let event = made_and_deleted(&repo);
+    let first = change(&repo.open());
+    repo.butter(&["new"]);
+    // The same secret, made and deleted in another change.
+    repo.write("again.env", &format!("TOKEN={}\n", token()));
+    repo.butter(&["status"]);
+    std::fs::remove_file(repo.root.join("again.env")).unwrap();
+    repo.butter(&["status"]);
+    let second = change(&repo.open());
+
+    let core = repo.open();
+    let plan = removal::plan(&core, &first, event, b"secret.env").unwrap();
+    assert_eq!(plan.other_changes, [second]);
+}

@@ -260,6 +260,13 @@ pub fn remove_file(global: &ui::Global, args: RemoveFileArgs) -> Result<()> {
             calls.join(", ")
         );
     }
+    if !plan.other_changes.is_empty() {
+        let changes: Vec<String> = plan.other_changes.iter().map(ui::short_change).collect();
+        eprintln!(
+            "The timelines of changes {} hold the same contents, and lose them too.",
+            changes.join(", ")
+        );
+    }
     let object = plan.removal().object.to_hex();
     eprintln!("{} the removal of {path}.", signer.prompt());
     let signature = signer.sign(

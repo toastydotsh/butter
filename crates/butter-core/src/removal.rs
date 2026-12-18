@@ -15,7 +15,7 @@
 //! checks, under the same lock, that the contents it reused from the store
 //! weren't removed meanwhile.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -296,6 +296,9 @@ pub struct Plan {
     /// Tool calls near those events, by position, which may hold the same
     /// text, such as a call that wrote the file.
     pub tool_calls: Vec<u64>,
+    /// Other changes whose timelines hold the same contents, at any path,
+    /// which the removal takes from them too.
+    pub other_changes: Vec<ChangeId>,
     /// The operation the visibility check saw, so removing can skip it if
     /// nothing has happened since.
     checked_at: ObjectId,
@@ -393,6 +396,23 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
         .map(|position| position as u64)
         .collect();
 
+    let mut other_changes = Vec::new();
+    let mut holds = HashMap::new();
+    for other in crate::timeline::changes_with_timelines(repo)? {
+        if other == *change {
+            continue;
+        }
+        for event in timeline::events(repo, &other)? {
+            if let EventKind::Edit { before, after } = &event.kind
+                && (tree_has(repo, before, &object, &mut holds)?
+                    || tree_has(repo, after, &object, &mut holds)?)
+            {
+                other_changes.push(other);
+                break;
+            }
+        }
+    }
+
     Ok(Plan {
         removal: Removal {
             repository: repo.repo_id()?,
@@ -405,8 +425,41 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
         rules,
         events: holding,
         tool_calls,
+        other_changes,
         checked_at: repo.op_id(),
     })
+}
+
+/// Whether `tree` has `object` as a file anywhere, remembering each tree's
+/// answer in `holds`, since timelines' trees share most subtrees.
+fn tree_has(
+    repo: &Repo,
+    tree: &ObjectId,
+    object: &ObjectId,
+    holds: &mut HashMap<ObjectId, bool>,
+) -> Result<bool> {
+    if let Some(&known) = holds.get(tree) {
+        return Ok(known);
+    }
+    let read: Tree = match repo.store().read(tree) {
+        Ok(read) => read,
+        // A tree gone from the store holds nothing to remove.
+        Err(StoreError::NotFound(_)) => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let mut found = false;
+    for entry in read.entries() {
+        found = if entry.kind == EntryKind::Tree {
+            tree_has(repo, &entry.id, object, holds)?
+        } else {
+            entry.id == *object
+        };
+        if found {
+            break;
+        }
+    }
+    holds.insert(*tree, found);
+    Ok(found)
 }
 
 fn tree_holds(repo: &Repo, tree: &ObjectId, path: &[u8], object: &ObjectId) -> Result<bool> {
