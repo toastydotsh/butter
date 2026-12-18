@@ -22,7 +22,20 @@ for faster builds. It's optional; see [Linking with mold](#linking-with-mold).
 
 ## Usage
 
-Set your name and email in `~/.config/butter/butter.toml`:
+`butter` is also installed as `btr`, for short.
+
+Run `butter setup` to set butter up on your machine. It asks for your name
+and email, which agent harnesses you use (Claude Code, Codex, OpenCode, or
+Pi) and whether to add butter's hooks to them, whether to add shell
+integration and completions, and which SSH key to sign in to hosts with.
+It shows what it will change before changing anything, and keeps a copy
+of any file it changes. Without a terminal, flags say what to set:
+
+```sh
+butter setup --name "Your Name" --email you@example.com --harness claude-code --shell zsh
+```
+
+Or set your name and email in `~/.config/butter/butter.toml` yourself:
 
 ```toml
 [user]
@@ -56,7 +69,9 @@ Every command first records the files on disk in the working-copy commit,
 | `butter workspace forget NAME [--delete]` | Remove a workspace, optionally deleting its directory |
 | `butter peek NAME [--diff]` | Show what another workspace is changing |
 | `butter agents [--json]` | Experimental: list every workspace's changed lines |
-| `butter shell init SHELL` | Print shell integration for bash, zsh, fish, or nu |
+| `butter setup` | Set up your name and email, agent harnesses' hooks, shell integration, and sign-in key |
+| `butter shell init SHELL` | Print shell integration and completions for bash, zsh, fish, or nu |
+| `butter shell completions SHELL [--name NAME]` | Print only the completions, for packaging |
 | `butter release create NAME [-r REV] -m MSG [--sign]` | Name a commit as a release, which never moves, optionally signed |
 | `butter release list` / `show NAME` / `delete NAME` | List, show, or delete releases here |
 | `butter large list [-r REV]` / `fetch [-r REV]` | List a commit's large files and their sizes, or download the ones that aren't here |
@@ -105,7 +120,8 @@ butter ignores files matched by `.gitignore` and `.butterignore` files.
 
 butter records what agents do in each change's timeline: your prompts, their
 tool calls (without the output), their replies, and the edits in between.
-Run `butter hook setup claude-code` (or `codex`, `opencode`, `pi`) and add
+`butter setup` adds the hooks for you. Or run `butter hook setup
+claude-code` (or `codex`, `opencode`, `pi`) and add
 what it prints to that tool's configuration. Then `butter timeline` shows
 the story behind a change. Timelines stay on your machine, and secrets found
 in them, such as API keys, are shown as `[auto-redacted: <rule>]`.

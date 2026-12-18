@@ -300,6 +300,12 @@ name = "Mohammad"
 email = "mohammad@example.com"
 ```
 
+`butter setup` asks for these, and for the rest of a person's setup: which
+agent harnesses to add butter's hooks to, shell integration and
+completions, and the SSH key to sign in with. It merges hooks into a
+harness's settings without touching what else is there, and keeps a copy
+of each file it changes beside it, as `NAME.before-butter`.
+
 Butter reads config from these files, in order. Later files override earlier
 ones:
 
