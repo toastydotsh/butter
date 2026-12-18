@@ -944,87 +944,22 @@ pub fn update_tree(
     tree_id: &ObjectId,
     changes: &BTreeMap<Vec<u8>, TreeChange>,
 ) -> Result<ObjectId> {
-    let changes: Vec<(&[u8], TreeChange)> = changes
-        .iter()
-        .map(|(path, change)| (path.as_slice(), *change))
-        .collect();
-    Ok(update_dir(store, Some(tree_id), &changes)?.unwrap_or_else(Tree::empty_id))
-}
-
-/// Applies `changes`, paths relative to the directory, to the tree `old`,
-/// or to an empty directory. Returns `None` if the result is empty.
-fn update_dir(
-    store: &Store,
-    old: Option<&ObjectId>,
-    changes: &[(&[u8], TreeChange)],
-) -> Result<Option<ObjectId>> {
-    let mut entries: BTreeMap<Vec<u8>, TreeEntry> = match old {
-        Some(id) => store
-            .read::<Tree>(id)?
-            .entries()
-            .iter()
-            .map(|entry| (entry.name.clone(), entry.clone()))
-            .collect(),
-        None => BTreeMap::new(),
-    };
-    let original = entries.clone();
-    let mut nested: BTreeMap<&[u8], Vec<(&[u8], TreeChange)>> = BTreeMap::new();
-    // Files first, so a file replaced by a directory, or the reverse, ends
-    // up as what's on disk now.
+    let mut entries = BTreeMap::new();
     for (path, change) in changes {
-        match path.iter().position(|&byte| byte == b'/') {
-            Some(slash) => nested
-                .entry(&path[..slash])
-                .or_default()
-                .push((&path[slash + 1..], *change)),
-            None => match change {
-                Some((kind, id)) => {
-                    entries.insert(path.to_vec(), file_entry(store, path.to_vec(), *kind, *id)?);
-                }
-                None => {
-                    if entries
-                        .get(*path)
-                        .is_some_and(|entry| entry.kind != EntryKind::Tree)
-                    {
-                        entries.remove(*path);
-                    }
-                }
-            },
-        }
-    }
-    for (name, changes) in nested {
-        let old_subtree = original
-            .get(name)
-            .filter(|entry| entry.kind == EntryKind::Tree)
-            .map(|entry| entry.id);
-        match update_dir(store, old_subtree.as_ref(), &changes)? {
-            Some(id) => {
-                entries.insert(
-                    name.to_vec(),
-                    TreeEntry {
-                        name: name.to_vec(),
-                        kind: EntryKind::Tree,
-                        id,
-                        large: None,
-                    },
-                );
+        let entry = match change {
+            Some((kind, id)) => {
+                let entry = file_entry(store, Vec::new(), *kind, *id)?;
+                Some(crate::tree::FileEntry {
+                    kind: entry.kind,
+                    id: entry.id,
+                    large: entry.large,
+                })
             }
-            None => {
-                if entries
-                    .get(name)
-                    .is_some_and(|entry| entry.kind == EntryKind::Tree)
-                {
-                    entries.remove(name);
-                }
-            }
-        }
+            None => None,
+        };
+        entries.insert(path.clone(), entry);
     }
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    let tree = Tree::new(entries.into_values().collect())
-        .map_err(|err| Error::Damaged(err.to_string()))?;
-    Ok(Some(store.write(&tree)?))
+    crate::tree::update(store, tree_id, &entries)
 }
 
 #[cfg(test)]

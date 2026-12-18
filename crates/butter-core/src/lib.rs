@@ -1,11 +1,13 @@
 //! Repositories, working copies, and the operation log.
 
+pub mod absorb;
 pub mod bookmark;
 pub mod config;
 pub mod diff;
 pub mod error;
 pub mod gc;
 pub mod large;
+pub mod merge;
 pub mod operation;
 pub mod redaction;
 pub mod release;
