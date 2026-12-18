@@ -544,6 +544,23 @@ fn an_add_that_cant_check_out_its_files_leaves_nothing_behind() {
     repo.butter(&["workspace", "add", "agent"]);
 }
 
+/// Makes `dir`'s workspace look as if its first checkout, to `tree`, had
+/// stopped before writing anything.
+fn stop_first_checkout(repo: &TestRepo, dir: &std::path::Path, tree: butter_store::ObjectId) {
+    let workspace_dir = dir.join(".butter");
+    let core = butter_core::Repo::open_for_reading(dir, Some(&repo.global_config())).unwrap();
+    let commit = core.working_copy_commit_id().unwrap();
+    let empty = butter_store::Tree::empty_id();
+    butter_core::working_copy::State::new(commit, empty)
+        .save(&workspace_dir)
+        .unwrap();
+    let mut journal = vec![1];
+    for id in [empty, tree, commit] {
+        journal.extend_from_slice(id.as_bytes());
+    }
+    fs::write(workspace_dir.join("working_copy/checkout"), journal).unwrap();
+}
+
 #[test]
 fn forget_deletes_a_workspace_whose_first_checkout_never_finished() {
     let repo = TestRepo::new();
@@ -551,19 +568,7 @@ fn forget_deletes_a_workspace_whose_first_checkout_never_finished() {
     for extra in [true, false] {
         repo.butter(&["workspace", "add", "agent"]);
         let dir = PathBuf::from(repo.butter(&["w", "path", "agent"]).trim_end());
-        // As if its first checkout, of files it can't write, had stopped.
-        let workspace_dir = dir.join(".butter");
-        let core = butter_core::Repo::open_for_reading(&dir, Some(&repo.global_config())).unwrap();
-        let commit = core.working_copy_commit_id().unwrap();
-        let empty = butter_store::Tree::empty_id();
-        butter_core::working_copy::State::new(commit, empty)
-            .save(&workspace_dir)
-            .unwrap();
-        let mut journal = vec![1];
-        for id in [empty, tree, commit] {
-            journal.extend_from_slice(id.as_bytes());
-        }
-        fs::write(workspace_dir.join("working_copy/checkout"), journal).unwrap();
+        stop_first_checkout(&repo, &dir, tree);
         assert!(
             repo.butter_fails(&["status", "-R", dir.to_str().unwrap()])
                 .contains("symlink")
@@ -572,7 +577,7 @@ fn forget_deletes_a_workspace_whose_first_checkout_never_finished() {
         if extra {
             fs::write(dir.join("notes.txt"), "written by hand").unwrap();
             let error = repo.butter_fails(&["workspace", "forget", "agent", "--delete"]);
-            assert!(error.contains("didn't write"), "{error}");
+            assert!(error.contains("holds files"), "{error}");
             assert!(dir.join("notes.txt").exists());
             repo.butter(&["workspace", "forget", "agent"]);
             fs::remove_dir_all(&dir).unwrap();
@@ -582,4 +587,24 @@ fn forget_deletes_a_workspace_whose_first_checkout_never_finished() {
         }
         assert!(!repo.butter(&["workspace", "list"]).contains("agent"));
     }
+}
+
+#[test]
+fn forget_finishes_an_interrupted_first_checkout_before_deleting() {
+    let repo = TestRepo::new();
+    repo.write("kept.txt", "kept\n");
+    repo.butter(&["new"]);
+    repo.butter(&["workspace", "add", "agent"]);
+    let dir = PathBuf::from(repo.butter(&["w", "path", "agent"]).trim_end());
+    let core = repo.open();
+    let tree = core
+        .read_commit(&core.workspace_commit("agent").unwrap())
+        .unwrap()
+        .tree;
+    // Stopped after writing its file, before saving that it had.
+    assert!(dir.join("kept.txt").exists());
+    stop_first_checkout(&repo, &dir, tree);
+    // The checkout can finish, so it does, and then the files go.
+    repo.butter(&["workspace", "forget", "agent", "--delete"]);
+    assert!(!dir.exists());
 }

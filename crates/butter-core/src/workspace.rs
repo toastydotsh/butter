@@ -268,19 +268,21 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
             Error::CantForget(format!("{name} is in use; try again when it's idle"))
         })?;
         // Record anything the workspace hasn't yet, so deleting the files
-        // loses nothing tracked. One whose first checkout never finished has
-        // nothing to record, and finishing it may be what fails, so it's
-        // deleted only if nothing but butter's own files is there.
-        if working_copy::first_checkout_pending(&other)? {
+        // loses nothing tracked. A first checkout that can't finish, such as
+        // of files this filesystem can't hold, fails that, but then there's
+        // nothing to record if nothing but `.butter` is there.
+        if let Err(err) = working_copy::snapshot(&mut other) {
+            let pending = working_copy::first_checkout_pending(&other)?;
+            if !pending {
+                return Err(err);
+            }
             if !holds_only_butter(&dir)? {
                 return Err(Error::CantForget(format!(
-                    "{name} never finished checking out its files, but {} holds files \
-                     butter didn't write; forget it without --delete, then look at them",
+                    "{name} never finished checking out its files ({err}), and {} holds \
+                     files; forget it without --delete, then look at them",
                     dir.display()
                 )));
             }
-        } else {
-            working_copy::snapshot(&mut other)?;
         }
         held = Some(other);
         repo.reload()?;

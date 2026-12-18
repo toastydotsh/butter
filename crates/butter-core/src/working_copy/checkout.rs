@@ -266,18 +266,39 @@ fn preflight(
     }
 
     if is_case_insensitive(tmp_dir)? {
-        let mut seen: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-        for path in flatten(store, to)?.into_keys() {
-            if let Some(other) = seen.insert(path.to_ascii_lowercase(), path.clone()) {
-                return Err(Error::Checkout(format!(
-                    "can't check out both {} and {}: this filesystem ignores case",
-                    String::from_utf8_lossy(&other),
-                    String::from_utf8_lossy(&path)
-                )));
-            }
+        let paths = flatten(store, to)?.into_keys().collect::<Vec<_>>();
+        if let Some((one, other)) = case_collision(&paths) {
+            return Err(Error::Checkout(format!(
+                "can't check out both {} and {}: this filesystem ignores case",
+                String::from_utf8_lossy(&one),
+                String::from_utf8_lossy(&other)
+            )));
         }
     }
     Ok(())
+}
+
+/// Two of `paths`' names, files or the directories above them, that only
+/// differ in case, if there are any. A file `Foo` and a directory `foo`
+/// collide too; a directory shared by several files doesn't collide with
+/// itself.
+fn case_collision(paths: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut seen: HashMap<String, &[u8]> = HashMap::new();
+    for path in paths {
+        let mut name = path.as_slice();
+        while !name.is_empty() {
+            let folded = String::from_utf8_lossy(name).to_lowercase();
+            match seen.get(&folded) {
+                Some(other) if *other != name => return Some((other.to_vec(), name.to_vec())),
+                Some(_) => {}
+                None => {
+                    seen.insert(folded, name);
+                }
+            }
+            name = split_parent(name).0;
+        }
+    }
+    None
 }
 
 /// Checks that the file on disk at a changed path is one checkout expects,
@@ -540,6 +561,20 @@ fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> i
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_that_differ_only_in_case_collide() {
+        let paths = |names: &[&str]| -> Vec<Vec<u8>> {
+            names.iter().map(|name| name.as_bytes().to_vec()).collect()
+        };
+        let collision = |names: &[&str]| case_collision(&paths(names)).is_some();
+        assert!(collision(&["README.md", "readme.md"]));
+        assert!(collision(&["Foo", "foo/bar"]));
+        assert!(collision(&["src/A/x", "src/a/y"]));
+        assert!(collision(&["\u{c9}t\u{e9}", "\u{e9}t\u{e9}"]));
+        assert!(!collision(&["a/x", "a/y", "b"]));
+        assert!(!collision(&["foo", "foobar"]));
+    }
+
     use super::*;
 
     #[test]
