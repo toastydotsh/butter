@@ -55,6 +55,22 @@ when it suits them.
 An operation log records every change to the repository's state, so any
 operation can be undone.
 
+The log, and every view in it, keeps every version of the files ever
+recorded, including files an agent made and deleted mid-turn. `butter gc`
+keeps the newest operations, 1,024 at most and by default, or fewer with
+`--keep`. It deletes every object that nothing kept refers to: no kept
+operation's view, no working copy's state or unfinished checkout, no
+timeline's edits, and no push that still owes the host. Undo and redo can't
+go back past the operations kept, and `.butter/op_horizon` records the
+oldest one, so walks of the log stop there. It runs only when asked.
+
+Collecting holds the operation lock, and it changes `.butter/gc` before it
+deletes anything and again once it's done. A command can find an object
+already stored and refer to it a moment later without writing it again, so
+an operation from a command that started before or during a collection
+fails and asks to be run again. So does the first operation after a
+collection that stopped partway.
+
 ### Bookmarks
 
 Butter uses bookmarks, as jj does: named pointers to commits that people and
@@ -711,9 +727,16 @@ descendants, which nothing depends on, since sync uses bookmarks.
   they aren't scanned again; a cache of clean results anyone can write could
   hide a secret from the warnings. An edit to it can add a false warning,
   which keeps push from dropping that timeline, but `butter remove-file`
-  scans the file again before a reviewer signs. Files left by a timeline that push dropped
-  before any of them had a finding stay in the store with nothing referring
-  to them, until butter has garbage collection.
+  scans the file again before a reviewer signs. Files left by a timeline that
+  push dropped stay in the store while operations kept for undo reach them;
+  `butter gc` deletes them once it forgets those operations.
+- `butter gc` refuses to run while a timeline journal has a damaged record,
+  since what the unreadable records refer to can't be told.
+- `.butter/op_horizon`, where `butter gc` records the oldest operation it
+  kept, can be changed by anything that can write `.butter`. Moving it
+  newer makes `op log`, undo, and `verify` stop early, and a later
+  `butter gc` then forgets everything older; it can't make gc delete what
+  the kept operations, working copies, timelines, or pushes refer to.
 - Text is scanned whole before it's cut to fit, the cut never goes through
   a secret, and each secret found is recorded wherever it's left in the
   stored text, even when the cut took what identified it, such as its key

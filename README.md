@@ -53,6 +53,7 @@ Every command first records the files on disk in the working-copy commit,
 | `butter agents [--json]` | Experimental: list every workspace's changed lines |
 | `butter shell init SHELL` | Print shell integration for bash, zsh, fish, or nu |
 | `butter verify` | Check that every object is intact and nothing is missing |
+| `butter gc [--keep N]` | Forget all but the last N operations (at most 1,024), and delete what nothing refers to |
 | `butter timeline [-r REV] [--json]` | Show the prompts, tool calls, replies, and edits behind a change |
 | `butter note TEXT` / `butter mark LABEL` | Add a summary or a marker to the timeline |
 | `butter hook setup HARNESS` | Print how to record Claude Code, Codex, OpenCode, or Pi sessions |
