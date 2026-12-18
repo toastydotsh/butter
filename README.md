@@ -26,8 +26,9 @@ for faster builds. It's optional; see [Linking with mold](#linking-with-mold).
 
 Run `butter setup` to set butter up on your machine. It asks for your name
 and email, which agent harnesses you use (Claude Code, Codex, OpenCode, or
-Pi) and whether to add butter's hooks to them, whether to add shell
-integration and completions, and which SSH key to sign in to hosts with.
+Pi) and whether to add butter's hooks to them, which shells to add
+integration and completions to, and which SSH key to sign in to hosts
+with.
 It shows what it will change before changing anything, and keeps a copy
 of any file it changes. Without a terminal, flags say what to set:
 
