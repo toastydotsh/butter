@@ -38,8 +38,13 @@ Every command first records the files on disk in the working-copy commit,
 | `butter init [PATH]` | Create a repository |
 | `butter status` | Show the working copy's changes and its parent |
 | `butter diff [-r REV] [--summary]` | Show the changes a commit makes |
-| `butter describe [REV] -m MESSAGE` | Set a commit's description |
+| `butter describe [REV] [-m MESSAGE \| --stdin]` | Set a commit's description; without `-m` or `--stdin`, in `$BUTTER_EDITOR`, `$VISUAL`, or `$EDITOR` |
 | `butter new [-m MESSAGE] [-r REV]` | Start a new commit on top of `@`, or of `REV`, checking out its files |
+| `butter edit REV` | Check out a commit to change it; its descendants follow each change |
+| `butter squash [-r REV] [--into REV] [PATHS]` | Move a commit's changes, or some files', into its parent or another commit |
+| `butter absorb [-r REV] [PATHS]` | Move each hunk into the commit below that wrote the lines it replaces |
+| `butter rebase [-r REV \| -s REV \| -b REV] -d REV` | Move a commit, a commit and its descendants, or a branch onto another commit |
+| `butter abandon [REV...]` | Drop commits; what's built on them goes onto their parents |
 | `butter log [-n N]` | Show the commit history |
 | `butter op log [-n N]` | Show the operation log |
 | `butter undo` | Undo the latest operation in this workspace; repeat to go further back |

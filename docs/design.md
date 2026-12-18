@@ -48,9 +48,41 @@ A commit keeps its change ID when it is rewritten, as in jj. Squash, split,
 and rebase create new commit objects with the same change ID where that makes
 sense.
 
-Conflicts are data. A commit can contain unresolved conflicts, and no command
-stops to make anyone resolve them. Agents keep working and resolve conflicts
-when it suits them.
+Conflicts are meant to be data: a commit that can contain unresolved
+conflicts, so no command stops to make anyone resolve them, and agents
+resolve them when it suits them. Butter can't record a conflict yet, so a
+rewrite whose merge conflicts refuses and changes nothing, as Known gaps
+says.
+
+### Rewriting commits
+
+`butter edit`, `squash`, `absorb`, `rebase`, and `abandon` rewrite commits
+as jj's do, and `describe` takes a description from `-m`, standard input,
+or an editor. Each one writes new versions of the commits it names and
+rebases every visible descendant onto them, so a commit's own changes,
+from its first parent to its tree, stay on top of whatever its parent
+becomes. Rebasing merges three ways: each file both sides changed is
+merged line by line, and changes to the same lines, an insertion beside
+the other side's change, or a binary or large file both changed, conflict.
+Commits another workspace is built on stay on the old versions until that
+workspace moves itself, and another workspace's working copy can't be
+named at all. A commit a remote's bookmark is on, or built on, is
+published, and is refused without `--ignore-immutable`.
+
+After `butter edit REV`, snapshots go into `REV` and rebase its
+descendants each time. A descendant whose rebase would conflict stays on
+the earlier version, with a warning, rather than stopping the snapshot. A
+working copy that's a head has no descendants, so the usual snapshot
+doesn't look for any.
+
+`butter squash` moves a commit's changes, or the changes to some paths,
+into its parent or `--into` another commit, and drops the commit if that
+leaves it empty, passing its description along. `butter absorb` moves each
+hunk into the commit below that wrote every line it replaces, among the
+commit's first parents that can be rewritten; hunks that only add lines,
+or replace lines several commits wrote, stay. `butter abandon` drops
+commits, moving their bookmarks to their parents, and starts a new working
+copy where a dropped one was.
 
 An operation log records every change to the repository's state, so any
 operation can be undone.
@@ -738,6 +770,13 @@ the protocol to never carry views, so another machine's workspace paths
 can't arrive. A view's heads can still include commits with visible
 descendants, which nothing depends on, since sync uses bookmarks.
 
+- A rewrite whose three-way merge conflicts refuses, since butter can't
+  record a conflict in a commit; recording them needs a format change. After
+  `butter edit`, a descendant that would conflict stays on the earlier
+  version of the commit being edited, so the change has two visible
+  versions until it's abandoned, or rebased once its files no longer
+  conflict. Rebasing a merge commit onto new
+  parents carries only the changes from its first parent.
 - Checkout refuses a tree with two names the filesystem treats as one,
   files or directories, so a tree with `src/A/x` and `src/a/y` can't be
   checked out on macOS. It probes whether the filesystem ignores case and
