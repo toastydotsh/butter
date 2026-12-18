@@ -174,6 +174,15 @@ impl Signer {
     /// Signs `statement` in `namespace`, as `ssh-keygen -Y sign` does, and
     /// returns the armored signature.
     pub fn sign(&self, namespace: &str, statement: &str) -> Result<String> {
+        // The agent is asked directly where that's all ssh-keygen would
+        // do, which saves starting it; anything else is left to it.
+        if self.key == Key::InAgent
+            && self.program == Path::new("ssh-keygen")
+            && let Some(socket) = self.lookup.socket()
+            && let Some(signature) = crate::agent::sign(&socket, &self.public, namespace, statement)
+        {
+            return Ok(signature);
+        }
         // Private to this user, and removed when it goes out of scope.
         let dir = tempfile::Builder::new()
             .prefix("butter-sign-")
@@ -297,7 +306,22 @@ impl Lookup {
 
     /// The lines `ssh-add -L` lists. Empty if there's no agent, or it
     /// holds no keys.
+    /// The agent's socket, if there's a place to look for one.
+    fn socket(&self) -> Option<PathBuf> {
+        self.agent
+            .clone()
+            .or_else(|| std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from))
+    }
+
     fn agent_lines(&self) -> Vec<String> {
+        // Asked directly, which saves starting ssh-add, unless another
+        // program was chosen to list the keys.
+        if self.ssh_add == Path::new("ssh-add")
+            && let Some(socket) = self.socket()
+            && let Some(lines) = crate::agent::list(&socket, self.timeout)
+        {
+            return lines;
+        }
         let mut command = Command::new(&self.ssh_add);
         command.arg("-L").stdin(Stdio::null()).stderr(Stdio::null());
         if let Some(agent) = &self.agent {

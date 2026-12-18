@@ -152,7 +152,7 @@ pub(crate) fn connect_for_reading<'a>(
 }
 
 /// On how many connections a fetch asks at once.
-const STRIPES: usize = 3;
+const STRIPES: usize = 8;
 
 /// Fetches from `remote`, signing in only if the host asks: public
 /// repositories need no sign-in, and others answer 401.

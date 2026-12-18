@@ -1,6 +1,7 @@
 //! The butter command line, installed as `butter` and as its short name,
 //! `btr`.
 
+mod agent;
 mod commands;
 mod http;
 mod ssh;
