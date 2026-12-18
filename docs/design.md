@@ -68,8 +68,11 @@ Collecting holds the operation lock, and it changes `.butter/gc` before it
 deletes anything and again once it's done. A command can find an object
 already stored and refer to it a moment later without writing it again, so
 an operation from a command that started before or during a collection
-fails and asks to be run again. So does the first operation after a
-collection that stopped partway.
+fails and asks to be run again. After a collection that stopped partway,
+some stored objects may have lost what they refer to, so nothing is
+recorded until `butter gc` is run again to finish it. Edit events and sync
+state, which name objects too, are recorded under the operation lock with
+the same check.
 
 ### Bookmarks
 
@@ -733,10 +736,15 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - `butter gc` refuses to run while a timeline journal has a damaged record,
   since what the unreadable records refer to can't be told.
 - `.butter/op_horizon`, where `butter gc` records the oldest operation it
-  kept, can be changed by anything that can write `.butter`. Moving it
-  newer makes `op log`, undo, and `verify` stop early, and a later
-  `butter gc` then forgets everything older; it can't make gc delete what
-  the kept operations, working copies, timelines, or pushes refer to.
+  kept, can be changed by anything that can write `.butter`. A horizon
+  counts only where the operation's parent is really gone, so moving it
+  changes nothing; deleting it makes `op log`, deep undo, `verify`, and
+  `butter gc` fail at the missing parent. Write the oldest operation `op log`
+  showed back into it to recover.
+- `butter gc` refuses when a workspace the view lists can't be read, such as
+  one on a disk that isn't mounted, since only its files say what it still
+  needs; forget the workspace or bring it back. Its live set takes about
+  100 bytes per stored object.
 - Text is scanned whole before it's cut to fit, the cut never goes through
   a secret, and each secret found is recorded wherever it's left in the
   stored text, even when the cut took what identified it, such as its key
