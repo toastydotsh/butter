@@ -9,6 +9,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 /// Sends requests with ureq over rustls, trusting the operating system's
 /// certificates and preferring post-quantum key exchange. Redirects are returned, never followed, and statuses of 400
 /// and up are responses, not errors, so the host's error body can be read.
+#[derive(Clone)]
 pub struct Https {
     agent: ureq::Agent,
 }

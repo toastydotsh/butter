@@ -418,7 +418,6 @@ fn push_unlocked(
         return Err(Error::Sync("name at least one bookmark to push".to_owned()));
     }
     let planning = crate::trace::span("push: plan");
-    let limits = client.info()?.limits;
     let url = client.base.url.clone();
     remove_stale_packs(repo);
 
@@ -485,6 +484,9 @@ fn push_unlocked(
     let extras = plan_extras(repo, &state, &with_extras)?;
     drop(finding);
     let reserve = header(&updates).to_string().len() as u64 + 4;
+    // Asked for only now: the answer may be on its way from another
+    // thread, which had the time it took to find what to send.
+    let limits = client.info()?.limits;
     let plan = plan_packs(&parts, &extras.items, &limits, reserve)?;
     drop(planning);
     if !extras.items.is_empty() {
@@ -766,7 +768,7 @@ fn delete_uploads(
                 .map_err(|err| Error::Sync(format!("writing the push pack: {err}")))?;
             Ok(Box::new(io::Cursor::new(pack)))
         };
-        if client.push(&header(&deletes), &empty).is_ok() {
+        if client.push(&header(&deletes), &empty, 0).is_ok() {
             let _ = update_state(repo, remote, url, |state| {
                 for (name, _) in chunk {
                     state.uploads.remove(name);
@@ -844,7 +846,10 @@ fn send_pack(
             Ok(Box::new(file))
         };
         let sending = crate::trace::span("push: send and wait for the host");
-        let answered = client.push(&header(updates), &open)?;
+        let pack_bytes = fs::metadata(&path)
+            .map_err(io_error("reading the push pack"))?
+            .len();
+        let answered = client.push(&header(updates), &open, pack_bytes)?;
         drop(sending);
         for (name, _, new) in updates {
             if answered.get(name) != new.as_ref() {

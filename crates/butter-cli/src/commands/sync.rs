@@ -202,6 +202,7 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
             }
         }
     };
+    let _noting = butter_core::trace::span("fetch: note what the host said");
     if let Err(err) = push::remember(repo, remote, &hints) {
         eprintln!(
             "warning: couldn't note what {} said: {err}",
@@ -347,6 +348,7 @@ pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
     let mut repo = ui::open_repo_to_read(global)?;
     let https = https_for(&repo, &args.remote)?;
     let fetched = fetch_signing_in(&mut repo, &args.remote, &https)?;
+    let _showing = butter_core::trace::span("fetch: show what moved");
     if fetched.moved.is_empty() {
         println!("Nothing changed on {}.", ui::printable(&args.remote));
     }
@@ -377,6 +379,13 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     let https = https_for(&repo, &args.remote)?;
     let mut hints = push::hints(&repo, &args.remote);
     let client = connect_with(&repo, &args.remote, &https, hints.usable_challenge())?;
+    // Asked on another thread while this one works out what to send, on a
+    // connection the push then uses.
+    let asking = {
+        let (https, base) = (https.clone(), client.base.clone());
+        std::thread::spawn(move || Client::new(&https, base).info().ok())
+    };
+    client.info_from(Box::new(move || asking.join().ok().flatten()));
     let pushed = if args.bookmarks.is_empty() {
         Ok(())
     } else {

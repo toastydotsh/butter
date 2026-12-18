@@ -46,7 +46,16 @@ pub struct Client<'a> {
     sent_kept: Cell<bool>,
     /// The challenge the host gave to keep for the next command.
     next: RefCell<Option<KeptChallenge>>,
+    /// What the host said about itself, once asked.
+    info: RefCell<Option<HostInfo>>,
+    /// Someone already asking the host about itself, to wait for instead
+    /// of asking again.
+    info_asked: RefCell<Option<InfoAsked<'a>>>,
 }
+
+/// Waits for an answer to `info` asked elsewhere, such as on another
+/// thread while a command starts. `None` means it has none to give.
+pub type InfoAsked<'a> = Box<dyn FnOnce() -> Option<HostInfo> + 'a>;
 
 /// A challenge a host gave to sign in with later.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +64,9 @@ pub struct KeptChallenge {
     /// How long it stays good, in seconds from when it was given.
     pub expires_in: u64,
 }
+
+/// The largest push pack sent from memory rather than streamed: 1 MiB.
+const SMALL_PUSH_BYTES: u64 = 1 << 20;
 
 /// The longest a kept challenge is trusted to stay good: 30 days.
 const MAX_KEPT_SECS: u64 = 30 * 24 * 3600;
@@ -109,7 +121,7 @@ fn percent_decode(value: &str) -> Option<String> {
 /// everything gets at most one signature a minute.
 const RENEW_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long before a session ends a streamed request signs in again
+/// How long before a session ends a request with a body signs in again
 /// first. A host checks the session when a request starts, but answers 401
 /// before reading the body, which can look like a broken connection.
 const RENEW_AHEAD: Duration = Duration::from_secs(120);
@@ -288,7 +300,14 @@ impl<'a> Client<'a> {
             kept: RefCell::new(None),
             sent_kept: Cell::new(false),
             next: RefCell::new(None),
+            info: RefCell::new(None),
+            info_asked: RefCell::new(None),
         }
+    }
+
+    /// Has [`Client::info`] wait for `asked` rather than ask the host.
+    pub fn info_from(&self, asked: InfoAsked<'a>) {
+        self.info_asked.replace(Some(asked));
     }
 
     /// Signs in again, unless there's no signer or the client did so less
@@ -373,6 +392,7 @@ impl<'a> Client<'a> {
         let Some((key, sign)) = &self.renew else {
             return Ok(None);
         };
+        let has_body = !matches!(body, Body::Empty);
         let (key_line, fingerprint) = key_line(key)?;
         let statement = Statement {
             origin: self.base.origin.clone(),
@@ -388,6 +408,9 @@ impl<'a> Client<'a> {
         self.sent_kept.set(true);
         let response = match self.send_with(method, path, content_type, body, Some(header)) {
             Err(Error::Host { status: 401, .. }) => return Ok(None),
+            // A host that refuses the sign-in may close the connection
+            // before it has read a body, which looks like this.
+            Err(Error::Sync(_)) if has_body => return Ok(None),
             other => other?,
         };
         let header = |name: &str| {
@@ -429,7 +452,9 @@ impl<'a> Client<'a> {
         let auth = path.starts_with("/butter/v1/auth/");
         let first = body()?;
         // The first request of a command with a kept challenge signs in.
-        let kept = if auth || self.is_signed_in() {
+        // `info` needs no session, so a host doesn't start one for it.
+        let open = auth || path == "/butter/v1/info";
+        let kept = if open || self.is_signed_in() {
             None
         } else {
             self.kept.take()
@@ -455,7 +480,7 @@ impl<'a> Client<'a> {
             .expires
             .get()
             .is_some_and(|at| at.saturating_duration_since(Instant::now()) < RENEW_AHEAD);
-        if signed_in && !auth && ending && matches!(first, Body::Reader(_)) {
+        if signed_in && !auth && ending && !matches!(first, Body::Empty) {
             self.renew()?;
         }
         match self.send_once(method, path, content_type, first) {
@@ -557,8 +582,22 @@ impl<'a> Client<'a> {
             .map_err(|err| Error::Sync(format!("the host's answer to {path} isn't valid: {err}")))
     }
 
-    /// The host's limits. Fails if it speaks another protocol version.
+    /// The host's limits and features, asked for once. Fails if it speaks
+    /// another protocol version.
     pub fn info(&self) -> Result<HostInfo> {
+        if let Some(info) = self.info.borrow().as_ref() {
+            return Ok(info.clone());
+        }
+        let asked = self.info_asked.take().and_then(|asked| asked());
+        let info = match asked {
+            Some(info) => info,
+            None => self.ask_info()?,
+        };
+        self.info.replace(Some(info.clone()));
+        Ok(info)
+    }
+
+    fn ask_info(&self) -> Result<HostInfo> {
         let info: Info = self.json("GET", "/butter/v1/info", None)?;
         if info.protocol != 1 {
             return Err(Error::Sync(format!(
@@ -849,19 +888,36 @@ impl<'a> Client<'a> {
         Ok(response.body)
     }
 
-    /// Pushes bookmark updates with the pack `open` reads. `header` is the
-    /// push header's JSON. Returns the host's bookmarks after the push.
+    /// Pushes bookmark updates with the pack `open` reads, of `pack_bytes`
+    /// bytes. `header` is the push header's JSON. Returns the host's
+    /// bookmarks after the push.
     pub fn push(
         &self,
         header: &Value,
         open: &dyn Fn() -> Result<Box<dyn Read + Send>>,
+        pack_bytes: u64,
     ) -> Result<BTreeMap<String, ObjectId>> {
         let header = header.to_string().into_bytes();
         let mut start = (header.len() as u32).to_be_bytes().to_vec();
         start.extend(header);
-        let make = || {
-            let body = std::io::Cursor::new(start.clone()).chain(open()?);
-            Ok(Body::Reader(Box::new(body)))
+        // A small pack is sent from memory, not streamed, so the request
+        // can be the one that signs in, and be sent again if it must.
+        let small = if pack_bytes <= SMALL_PUSH_BYTES {
+            let mut body = start.clone();
+            open()?
+                .take(SMALL_PUSH_BYTES + 1)
+                .read_to_end(&mut body)
+                .map_err(|err| Error::Sync(format!("reading the push pack: {err}")))?;
+            Some(body)
+        } else {
+            None
+        };
+        let make = || match &small {
+            Some(body) => Ok(Body::Bytes(body.clone())),
+            None => {
+                let body = std::io::Cursor::new(start.clone()).chain(open()?);
+                Ok(Body::Reader(Box::new(body)))
+            }
         };
         let response = self.send(
             "POST",

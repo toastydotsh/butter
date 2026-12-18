@@ -642,13 +642,12 @@ fn a_push_uploads_the_large_files_the_host_lacks_and_never_packs_them() {
     let (mut repo, _, large) = repo_with_large(dir.path(), b"large contents");
 
     // A host without the feature is refused before anything is sent.
-    let script = Script::default().json(200, info()).json(200, info());
+    let script = Script::default().json(200, info());
     let client = Client::new(&script, base());
     let error = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
     assert!(error.to_string().contains("doesn't support"), "{error}");
 
     let script = Script::default()
-        .json(200, info())
         .json(200, info_with(&["large-files"]))
         .json(200, json!({"missing": [large.to_hex()]}))
         .json(200, json!({}))
@@ -682,7 +681,6 @@ fn a_push_uploads_again_a_large_file_the_host_dropped_and_tries_once_more() {
         "missing": [large.to_hex()],
     }});
     let script = Script::default()
-        .json(200, info())
         .json(200, info_with(&["large-files"]))
         .json(200, json!({"missing": []}))
         .json(409, dropped.clone())
@@ -707,7 +705,6 @@ fn a_push_uploads_again_a_large_file_the_host_dropped_and_tries_once_more() {
         "missing": [other.to_hex()],
     }});
     let script = Script::default()
-        .json(200, info())
         .json(200, info_with(&["large-files"]))
         .json(200, json!({"missing": []}))
         .json(409, dropped.clone())
@@ -1903,8 +1900,8 @@ fn an_interrupted_split_push_resumes_from_its_uploads() {
         upload["new"].clone(),
     );
     let script = Script::default()
-        .json(200, info_with_limit(1_000_000))
         .json(200, json!({"bookmarks": on_host}))
+        .json(200, info_with_limit(1_000_000))
         .echo_push()
         .echo_push();
     let client = Client::new(&script, base());
@@ -2092,7 +2089,6 @@ fn leftover_uploads_this_push_doesnt_need_are_deleted_and_moved_ones_left_alone(
     });
     std::fs::write(repo.repo_dir().join("sync/origin.json"), state.to_string()).unwrap();
     let script = Script::default()
-        .json(200, info())
         .json(
             200,
             json!({"bookmarks": {
@@ -2102,6 +2098,7 @@ fn leftover_uploads_this_push_doesnt_need_are_deleted_and_moved_ones_left_alone(
             }}),
         )
         .echo_push()
+        .json(200, info())
         .echo_push();
     push::push(
         &mut repo,
@@ -2113,7 +2110,7 @@ fn leftover_uploads_this_push_doesnt_need_are_deleted_and_moved_ones_left_alone(
     let requests = script.requests.borrow();
     // Only `a` is deleted: `b` moved, `c` is gone, and `main` isn't an upload.
     assert_eq!(
-        updates_of(&requests[2].body),
+        updates_of(&requests[1].body),
         [json!({"name": "butter-upload/a/0-0", "old": main.to_hex(), "new": null})]
     );
     assert_eq!(sync_state(&repo)["uploads"], json!({}));
