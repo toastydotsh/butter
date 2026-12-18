@@ -103,21 +103,26 @@ fn squash_moves_changes_into_the_parent_and_drops_what_it_empties() {
 
 #[test]
 fn squash_into_an_earlier_commit_carries_the_change_through_the_ones_between() {
-    let repo = stack();
-    let add = change(&repo, "@---");
-    repo.write("f.txt", "one\nTWO\nthree\nFOUR\nFIVE\n");
+    let repo = TestRepo::new();
+    repo.write("f.txt", "1\n2\n3\n4\n5\n6\n7\n");
+    repo.butter(&["describe", "-m", "add f"]);
+    let add = change(&repo, "@");
+    repo.butter(&["new"]);
+    repo.write("f.txt", "1\n2\n3\n4\n5\n6\nseven\n");
+    repo.butter(&["describe", "-m", "change seven"]);
+    repo.butter(&["new"]);
+    repo.write("f.txt", "one\n2\n3\n4\n5\n6\nseven\n");
     repo.butter(&["squash", "--into", &add]);
     assert_eq!(
         file_in(&repo, &add, "f.txt").as_deref(),
-        Some("one\ntwo\nthree\nFOUR\nfive\n")
+        Some("one\n2\n3\n4\n5\n6\n7\n")
     );
     assert_eq!(
         file_in(&repo, "@-", "f.txt").as_deref(),
-        Some("one\nTWO\nthree\nFOUR\nFIVE\n")
+        Some("one\n2\n3\n4\n5\n6\nseven\n")
     );
-    assert_eq!(repo.read("f.txt"), "one\nTWO\nthree\nFOUR\nFIVE\n");
+    assert_eq!(repo.read("f.txt"), "one\n2\n3\n4\n5\n6\nseven\n");
 }
-
 #[test]
 fn rebase_moves_a_commit_its_descendants_or_its_branch() {
     let repo = TestRepo::new();
@@ -343,4 +348,70 @@ fn another_workspaces_commits_are_left_to_it() {
     assert_eq!(repo.open().view().workspaces["agent"].commit, theirs);
     let status = repo.butter_in(&path, &["status"]);
     assert!(status.contains("Working copy"), "{status}");
+}
+
+#[test]
+fn moving_away_what_was_built_on_an_edited_commit_keeps_it_visible() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "a\n");
+    repo.butter(&["describe", "-m", "a"]);
+    let a = change(&repo, "@");
+    repo.butter(&["new"]);
+    repo.write("b.txt", "b\n");
+    repo.butter(&["describe", "-m", "b"]);
+    let b = change(&repo, "@");
+    repo.butter(&["new"]);
+    repo.butter(&["edit", &a]);
+    repo.butter(&["rebase", "-s", &b, "-d", "root"]);
+    repo.write("other.txt", "edited\n");
+    repo.butter(&["status"]);
+    let log = repo.butter(&["log"]);
+    assert!(log.contains(&a[..8]), "{log}");
+    assert_eq!(
+        file_in(&repo, "@", "other.txt").as_deref(),
+        Some("edited\n")
+    );
+}
+#[test]
+fn descendants_follow_an_edit_after_an_abandon_or_squash() {
+    // Abandoning the two commits between leaves the working copy on `add f`.
+    let repo = stack();
+    let add = change(&repo, "@---");
+    let five = change(&repo, "@-");
+    repo.write("x.txt", "x\n");
+    repo.butter(&["abandon", &five]);
+    repo.butter(&["abandon", "@-"]);
+    let top = change(&repo, "@");
+    repo.butter(&["edit", &add]);
+    repo.write("g.txt", "g\n");
+    repo.butter(&["status"]);
+    assert_eq!(file_in(&repo, &top, "g.txt").as_deref(), Some("g\n"));
+    assert_eq!(
+        commit(&repo, &top).parents,
+        [resolve(&repo.open(), &add).unwrap()]
+    );
+
+    // Squashing the working copy into its parent, then building on it.
+    let repo = stack();
+    repo.write("h.txt", "h\n");
+    repo.butter(&["squash"]);
+    let parent = change(&repo, "@-");
+    repo.write("i.txt", "i\n");
+    repo.butter(&["new"]);
+    let built = change(&repo, "@-");
+    repo.butter(&["edit", &parent]);
+    repo.write("j.txt", "j\n");
+    repo.butter(&["status"]);
+    assert_eq!(file_in(&repo, &built, "j.txt").as_deref(), Some("j\n"));
+}
+#[test]
+fn absorb_leaves_another_workspaces_commit_alone() {
+    let repo = stack();
+    repo.butter(&["workspace", "add", "agent"]);
+    let theirs = repo.open().view().workspaces["agent"].commit.to_hex();
+    let error = repo.butter_fails(&["absorb", "-r", &theirs]);
+    assert!(
+        error.contains("working copy of workspace \"agent\""),
+        "{error}"
+    );
 }

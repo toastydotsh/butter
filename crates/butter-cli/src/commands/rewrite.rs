@@ -212,8 +212,12 @@ pub fn edit(global: &ui::Global, args: EditArgs) -> Result<()> {
     Ok(())
 }
 
-/// Says where the working copy is now, if a new one was started.
+/// Says which bookmarks were deleted, and where the working copy is now,
+/// if a new one was started.
 fn report(repo: &Repo, rewritten: &Rewritten) -> Result<()> {
+    for name in &rewritten.deleted_bookmarks {
+        println!("Deleted bookmark {name}, whose commit was on the root.");
+    }
     if let Some(new) = rewritten.new_working_copy {
         println!("Working copy  (@) : {}", ui::commit_line(repo, &new)?);
     }
