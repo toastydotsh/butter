@@ -505,12 +505,13 @@ pub fn install_shell(env: &Env, shell: Shell, integration: &str) -> Result<Outco
             ),
         },
     };
-    // butter's own files, nushell's and fish's, are replaced without a
-    // backup.
-    let ours = matches!(shell, Shell::Nu | Shell::Fish)
-        && old.as_deref().is_some_and(|old| {
-            old.starts_with("# butter shell integration") || loads_integration(old)
-        });
+    // An earlier butter's copy of nushell's integration is replaced
+    // without a backup. fish's file is only ever butter's one line, so one
+    // that's different has someone's own lines, and is backed up.
+    let ours = shell == Shell::Nu
+        && old
+            .as_deref()
+            .is_some_and(|old| old.starts_with("# butter shell integration"));
     write_file(&path, old.as_deref(), &contents, ours)
 }
 
@@ -748,6 +749,13 @@ mod tests {
             Outcome::Updated(path.clone())
         );
         assert!(!path.with_file_name("butter.nu.before-butter").exists());
+
+        // A fish file with someone's own lines is backed up.
+        let fish = Shell::Fish.file(&env);
+        std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
+        std::fs::write(&fish, "butter shell init fish | source\nset -x MINE 1\n").unwrap();
+        let outcome = install_shell(&env, Shell::Fish, "").unwrap();
+        assert!(matches!(outcome, Outcome::Changed { .. }), "{outcome:?}");
     }
 
     #[test]
