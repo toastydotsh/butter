@@ -4,6 +4,7 @@ pub mod bookmark;
 pub mod config;
 pub mod diff;
 pub mod error;
+pub mod gc;
 pub mod operation;
 pub mod redaction;
 pub mod removal;

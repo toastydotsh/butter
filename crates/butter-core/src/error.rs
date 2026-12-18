@@ -91,6 +91,10 @@ pub enum Error {
     Removed { object: ObjectId, reviewer: String },
     #[error("file contents this command stored were removed while it ran; run it again")]
     RemovedWhileRunning,
+    #[error("`butter gc` ran while this command ran; run it again")]
+    CollectedWhileRunning,
+    #[error("`butter gc` keeps between 1 and {max} operations, not {0}", max = crate::gc::MAX_KEPT)]
+    InvalidKeep(usize),
     #[error(
         "the path {0} is too long or too deeply nested; butter tracks paths of up to \
          1,000 bytes and 128 levels"

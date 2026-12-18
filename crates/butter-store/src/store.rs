@@ -164,6 +164,23 @@ impl Store {
         }
     }
 
+    /// Deletes a stored object of any kind, for garbage collection, which
+    /// decides nothing refers to it. Returns its size on disk, or `None` if
+    /// it was already gone.
+    pub fn delete_unreferenced(&self, id: &ObjectId) -> Result<Option<u64>> {
+        let path = self.object_path(id);
+        let size = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(Some(size)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_error(format!("removing object {id}"))(err)),
+        }
+    }
+
     /// Deletes a stored blob for good, durably. Nothing visible may refer
     /// to it; the caller checks. Fails if it isn't a blob, and does nothing
     /// if it's already gone.

@@ -21,7 +21,7 @@ use butter_scan::Scanner;
 use butter_store::durable::{random_name, sync_dir};
 use butter_store::{Actor, Agent, ChangeId, Event, EventKind, Finding, ObjectId};
 
-use crate::error::{Result, io_error};
+use crate::error::{Error, Result, io_error};
 use crate::repo::{Repo, now};
 
 const JOURNAL_DIR: &str = "timelines";
@@ -691,6 +691,42 @@ pub fn events(repo: &Repo, change: &ChangeId) -> Result<Vec<Event>> {
         Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
     }
     Ok(parse(&data).0)
+}
+
+/// The trees the edit events in every timeline journal refer to, old and
+/// damaged copies included, so garbage collection keeps them. Fails if a
+/// journal has a damaged record, since what comes after it can't be read.
+pub(crate) fn edit_trees(repo: &Repo) -> Result<Vec<ObjectId>> {
+    let dir = repo.repo_dir().join(JOURNAL_DIR);
+    let context = || format!("reading {}", dir.display());
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(io_error(context())(err)),
+    };
+    let mut trees = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(io_error(context()))?.path();
+        let metadata = fs::symlink_metadata(&path).map_err(io_error(context()))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let data = fs::read(&path).map_err(io_error(format!("reading {}", path.display())))?;
+        let (events, _, tail) = parse(&data);
+        if let Tail::Damaged = tail {
+            return Err(Error::Damaged(format!(
+                "{} has a damaged record, and what it refers to can't be told; \
+                 recover or delete it first",
+                path.display()
+            )));
+        }
+        for event in events {
+            if let EventKind::Edit { before, after } = event.kind {
+                trees.extend([before, after]);
+            }
+        }
+    }
+    Ok(trees)
 }
 
 /// The people and agents who took part in a timeline.

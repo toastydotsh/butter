@@ -77,6 +77,9 @@ pub struct Repo {
     /// The secret scanner for this repository's rules, made when first
     /// needed, and messages about rules it left out.
     scanner: std::sync::OnceLock<(butter_scan::Scanner, Vec<String>)>,
+    /// `butter gc`'s mark when this was opened, so an operation recorded
+    /// after a collection ran meanwhile can be refused.
+    gc_mark: Option<String>,
     /// Held until the repository is dropped or unlocked. Closing the file
     /// releases it. `None` for a repository opened only for reading.
     workspace_lock: Option<File>,
@@ -270,6 +273,8 @@ impl Repo {
         let main_root = repo_dir.parent().unwrap_or(&root).to_owned();
         let config = config::load(&main_root, global_config)?;
 
+        // Read once the workspace is ours, before anything is looked up.
+        let gc_mark = crate::gc::read_mark(&repo_dir);
         Ok(Some(Repo {
             root,
             workspace,
@@ -282,6 +287,7 @@ impl Repo {
             operation,
             view,
             scanner: std::sync::OnceLock::new(),
+            gc_mark,
             workspace_lock: lock,
         }))
     }
@@ -555,6 +561,12 @@ impl Repo {
         Ok(())
     }
 
+    /// Notes the mark a collection this process ran left, so its own later
+    /// operations aren't refused.
+    pub(crate) fn set_gc_mark(&mut self, mark: Option<String>) {
+        self.gc_mark = mark;
+    }
+
     /// Takes the repository-wide lock held while an operation is recorded.
     pub(crate) fn lock_operations(&self) -> Result<File> {
         lock_file(&self.repo_dir.join(OP_LOCK_FILE), &mut || {})
@@ -590,6 +602,7 @@ impl Repo {
         // before taking the lock, so other workspaces don't wait on it.
         self.store.flush()?;
         let _lock = self.lock_operations()?;
+        crate::gc::check_unchanged(&self.repo_dir, self.gc_mark.as_deref())?;
         self.reload()?;
         crate::removal::check_reused(self, reused)?;
         let mut view = self.view.clone();
@@ -1087,6 +1100,7 @@ mod tests {
             operation: first.operation.clone(),
             view: first.view.clone(),
             scanner: std::sync::OnceLock::new(),
+            gc_mark: None,
             workspace_lock: Some(lock_file(&dir.path().join("other.lock"), &mut || {}).unwrap()),
         };
 

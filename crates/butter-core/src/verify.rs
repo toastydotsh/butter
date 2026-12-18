@@ -26,6 +26,7 @@ pub fn verify(repo: &Repo) -> Result<Report> {
         .collect();
 
     let mut seen = HashSet::new();
+    let horizon = crate::gc::op_horizon(repo.repo_dir());
     let mut pending_ops = vec![repo.op_id()];
     let mut pending_commits = Vec::new();
     while let Some(op_id) = pending_ops.pop() {
@@ -39,7 +40,10 @@ pub fn verify(repo: &Repo) -> Result<Report> {
                 continue;
             }
         };
-        pending_ops.extend(operation.parents);
+        // `butter gc` forgot the operations before its horizon.
+        if Some(op_id) != horizon {
+            pending_ops.extend(operation.parents);
+        }
         match store.read::<View>(&operation.view) {
             Ok(view) => {
                 pending_commits.extend(view.heads);

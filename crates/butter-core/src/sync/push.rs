@@ -81,6 +81,37 @@ pub(super) struct StateLock {
     _file: File,
 }
 
+/// The commits every remote's sync state still names: pushes owing reviews
+/// or timelines, and upload bookmarks left on a host. Garbage collection
+/// keeps them. Fails on a state it can't read, rather than miss one.
+pub(crate) fn referenced_commits(repo: &Repo) -> Result<Vec<ObjectId>> {
+    let dir = repo.repo_dir().join("sync");
+    let context = || format!("reading {}", dir.display());
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(io_error(context())(err)),
+    };
+    let mut commits = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(io_error(context()))?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(io_error(format!("reading {}", path.display())))?;
+        let state: SyncState = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Sync(format!("{} isn't valid: {err}", path.display())))?;
+        commits.extend(
+            state
+                .pending
+                .iter()
+                .chain(state.uploads.values())
+                .filter_map(|hex| ObjectId::from_hex(hex)),
+        );
+    }
+    Ok(commits)
+}
+
 fn state_path(repo: &Repo, remote: &str) -> PathBuf {
     repo.repo_dir().join("sync").join(format!("{remote}.json"))
 }

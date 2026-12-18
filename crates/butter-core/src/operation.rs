@@ -23,11 +23,13 @@ pub fn log(repo: &Repo) -> Result<Vec<(ObjectId, Operation)>> {
 }
 
 /// Walks the operation log newest first, following each operation's first
-/// parent. Each operation is read only when the walk reaches it.
+/// parent, as far as `butter gc` kept it. Each operation is read only when
+/// the walk reaches it.
 pub fn walk(repo: &Repo) -> Walk<'_> {
     Walk {
         repo,
         next: Some((repo.op_id(), Some(repo.operation().clone()))),
+        horizon: crate::gc::op_horizon(repo.repo_dir()),
     }
 }
 
@@ -36,6 +38,8 @@ pub struct Walk<'a> {
     repo: &'a Repo,
     /// The next operation to yield, if it's already read.
     next: Option<(ObjectId, Option<Operation>)>,
+    /// The oldest operation kept, whose parents are gone.
+    horizon: Option<ObjectId>,
 }
 
 impl Iterator for Walk<'_> {
@@ -50,7 +54,10 @@ impl Iterator for Walk<'_> {
                 Err(error) => return Some(Err(error.into())),
             },
         };
-        self.next = operation.parents.first().map(|parent| (*parent, None));
+        self.next = match self.horizon {
+            Some(horizon) if horizon == id => None,
+            _ => operation.parents.first().map(|parent| (*parent, None)),
+        };
         Some(Ok((id, operation)))
     }
 }
@@ -60,6 +67,10 @@ impl Iterator for Walk<'_> {
 pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     let (target_id, target) =
         undo_target(walk(repo), repo.workspace_name())?.ok_or(Error::NothingToUndo)?;
+    // Its parent, and the view to go back to, were forgotten.
+    if Some(target_id) == crate::gc::op_horizon(repo.repo_dir()) {
+        return Err(Error::NothingToUndo);
+    }
     let parent_id = *target.parents.first().ok_or(Error::NothingToUndo)?;
     let parent: Operation = repo.store().read(&parent_id)?;
 
@@ -87,6 +98,9 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
 pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
     let (undo_id, undo) =
         redo_target(walk(repo), repo.workspace_name())?.ok_or(Error::NothingToRedo)?;
+    if Some(undo_id) == crate::gc::op_horizon(repo.repo_dir()) {
+        return Err(Error::NothingToRedo);
+    }
     let parent_id = *undo.parents.first().ok_or(Error::NothingToRedo)?;
     let parent: Operation = repo.store().read(&parent_id)?;
 

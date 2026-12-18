@@ -453,6 +453,28 @@ fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
     recorded.err().map(|err| err.to_string())
 }
 
+/// The commits and trees a workspace's own files name: its recorded state,
+/// a checkout in progress, and a notice of kept edits. Garbage collection
+/// keeps them.
+pub(crate) fn referenced(
+    workspace_dir: &std::path::Path,
+) -> Result<(Vec<ObjectId>, Vec<ObjectId>)> {
+    let state = State::load(workspace_dir)?;
+    let mut commits = vec![state.commit_id];
+    let mut trees = vec![state.tree_id];
+    if let Some(journal) = Journal::load(workspace_dir)? {
+        commits.push(journal.commit_id);
+        trees.extend([journal.from_tree, journal.to_tree]);
+    }
+    let notice = workspace_dir.join("working_copy").join(KEPT_EDITS_NOTICE);
+    if let Ok(text) = std::fs::read_to_string(notice)
+        && let Some(commit) = ObjectId::from_hex(text.trim())
+    {
+        commits.push(commit);
+    }
+    Ok((commits, trees))
+}
+
 /// Whether the workspace's first checkout, into its empty directory, never
 /// finished, as when its files couldn't be written there. Then it has no
 /// files of its own to record.
