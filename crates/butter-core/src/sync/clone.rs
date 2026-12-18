@@ -31,10 +31,12 @@ pub fn finish(
         .remote_bookmarks
         .get(remote)
         .is_some_and(|marks| !marks.is_empty());
+    // An empty repository has nothing to check out, whatever default the
+    // host names for it.
+    if chosen.is_none() && !has_bookmarks {
+        return Ok(None);
+    }
     let Some(name) = chosen.or(host_default) else {
-        if !has_bookmarks {
-            return Ok(None);
-        }
         return Err(Error::Sync(format!(
             "{remote} doesn't name a default bookmark; choose one with `-b NAME`"
         )));

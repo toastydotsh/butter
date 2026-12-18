@@ -320,7 +320,15 @@ impl<'a> Client<'a> {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         };
-        if info.features.len() > MAX_FEATURES || !info.features.iter().all(plain) {
+        let distinct = info
+            .features
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if info.features.len() > MAX_FEATURES
+            || distinct != info.features.len()
+            || !info.features.iter().all(plain)
+        {
             return Err(Error::Sync(
                 "the host lists features butter can't read".to_owned(),
             ));

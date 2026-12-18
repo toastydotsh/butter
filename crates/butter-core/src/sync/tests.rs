@@ -245,6 +245,11 @@ fn cloning_a_repository_with_no_bookmarks_keeps_it() {
         super::clone::finish(&mut repo, "origin", None, None).unwrap(),
         None
     );
+    // Even one whose host names a default it doesn't have yet.
+    assert_eq!(
+        super::clone::finish(&mut repo, "origin", None, Some("main")).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -255,10 +260,12 @@ fn info_lists_features_and_bad_ones_or_a_bad_default_are_refused() {
     let found = Client::new(&script, base()).info().unwrap();
     assert!(found.supports("releases") && !found.supports("large-files"));
 
-    let mut answer = info();
-    answer["features"] = json!(["Has Spaces"]);
-    let script = Script::default().json(200, answer);
-    assert!(Client::new(&script, base()).info().is_err());
+    for features in [json!(["Has Spaces"]), json!(["releases", "releases"])] {
+        let mut answer = info();
+        answer["features"] = features;
+        let script = Script::default().json(200, answer);
+        assert!(Client::new(&script, base()).info().is_err());
+    }
 
     let main = ObjectId::from_bytes([1; 32]);
     let mut listed = bookmarks_json(&main);
