@@ -697,7 +697,8 @@ returns every release, one per name:
 {"releases": ["butter release v1\nname v1.0\ncommit 3f2a...\n...", "..."]}
 ```
 
-Like every JSON response, it's at most 64 MiB. A user who can't read the
+Like every JSON response, it's at most 64 MiB, and it lists at most 100,000
+releases. A user who can't read the
 repository gets 404 `not_found`. A client checks each record, ignores ones
 that aren't valid, and checks signatures against its own trusted reviewers.
 
@@ -711,9 +712,10 @@ The host MUST, in order:
 
 1. Check that the user may push: 403 `forbidden`.
 2. Check the body: 400 `bad_request` if a file isn't a valid record, by
-   format.md, followed by nothing or by one armored SSH signature, if two
-   name the same release, or if it holds more than 1,000; 413 `too_large`
-   past 64 MiB.
+   format.md, followed by nothing or by one SSH signature that's valid over
+   the record in the namespace `butter-release` by the key it holds, as for
+   reviews, if two name the same release, or if it holds more than 1,000;
+   413 `too_large` past 64 MiB.
 3. Apply its policy. A host MAY require every release to be signed in the
    namespace `butter-release` by a reviewer it trusts, as it may for
    reviews: 403 `unsigned_release`.
@@ -721,20 +723,22 @@ The host MUST, in order:
    than a `butter-upload/` one, or another release: 409 `missing_objects`.
 5. In one atomic step, for every release: if none of that name exists,
    keep it; if one with the same record exists, keep the existing file,
-   unless it's unsigned and this one is signed, in which case keep this
-   one; otherwise refuse them all with 409 `release_exists`.
+   unless this one is signed by a reviewer the host trusts and the existing
+   one isn't, in which case keep this one; otherwise refuse them all with
+   409 `release_exists`. A host that trusts no reviewers never replaces a
+   file.
 6. Answer `200` with `{}`.
 
-The record of a kept release never changes; only an unsigned one can gain a
-signature. Deleting a release is the host's administrators' decision,
+The record of a kept release never changes; only one without a trusted
+signature can gain one. Deleting a release is the host's administrators' decision,
 outside this protocol.
 
 ## Limits a client applies
 
 Whatever a host advertises, the butter client accepts at most: 64 MiB per
 object, 100 million objects per fetch, 16 MiB per segment, 1 MiB per event,
-256 MiB per timeline response, 100,000 bookmarks, and 64 MiB for any JSON
-response.
+256 MiB per timeline response, 100,000 bookmarks, 100,000 releases, and 64
+MiB for any JSON response.
 
 ## Test vectors
 
