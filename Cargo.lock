@@ -340,6 +340,7 @@ dependencies = [
  "getrandom 0.4.4",
  "proptest",
  "rustix",
+ "sha2",
  "tempfile",
  "thiserror",
  "zstd",

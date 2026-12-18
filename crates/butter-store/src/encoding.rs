@@ -68,6 +68,10 @@ impl Writer {
         self.bytes(value.as_bytes());
     }
 
+    pub fn array(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
     pub fn object_id(&mut self, id: &ObjectId) {
         self.buf.extend_from_slice(id.as_bytes());
     }
@@ -95,7 +99,7 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
         Ok(self.take(N)?.try_into().expect("take returns N bytes"))
     }
 

@@ -21,7 +21,7 @@ use crate::durable::sync_dir;
 use crate::durable::{random_suffix, sync_files};
 use crate::encoding::DecodeError;
 use crate::id::ObjectId;
-use crate::object::{ObjectKind, StoredObject};
+use crate::object::{LargeMeta, ObjectKind, StoredObject};
 
 /// zstd's fastest level. Snapshots hash and store every changed file, so
 /// speed matters more than size here.
@@ -178,57 +178,64 @@ impl Store {
     }
 
     /// Stores a large file's contents from `reader`, as they are, durably,
-    /// and returns their ID: the blob ID the same contents would have. They
-    /// replace any stored copy, so a damaged one is repaired.
-    pub fn write_large_from(&self, reader: impl Read) -> Result<ObjectId> {
-        let (tmp, id, _) = self.write_large_tmp(reader, u64::MAX)?;
-        self.install_large(&tmp, &id)?;
-        Ok(id)
+    /// and returns their ID, the blob ID the same contents would have, and
+    /// what their entry records. They replace any stored copy, so a damaged
+    /// one is repaired.
+    pub fn write_large_from(&self, reader: impl Read) -> Result<(ObjectId, LargeMeta)> {
+        let (tmp, id, meta) = self.write_large_tmp(reader, u64::MAX)?;
+        self.install_large(&tmp, &id, &meta)?;
+        Ok((id, meta))
     }
 
     /// Stores a large file's contents from `reader`, such as a download,
-    /// only if they're at most `max` bytes and hash to `id`; nothing else
-    /// stored is touched otherwise. Returns their size.
-    pub fn write_large_expecting(&self, id: &ObjectId, reader: impl Read, max: u64) -> Result<u64> {
-        let (tmp, got, size) = self.write_large_tmp(reader, max)?;
-        if size > max {
-            let _ = fs::remove_file(&tmp);
+    /// only if they're at most `max` bytes and are what an entry with `id`
+    /// and `meta` names; nothing else stored is touched otherwise. At most
+    /// one byte more than the entry's size is read.
+    pub fn write_large_expecting(
+        &self,
+        id: &ObjectId,
+        meta: &LargeMeta,
+        reader: impl Read,
+        max: u64,
+    ) -> Result<()> {
+        if meta.size > max {
             return Err(StoreError::TooLarge {
                 kind: "large file",
-                size,
+                size: meta.size,
                 max,
             });
         }
-        if got != *id {
+        let (tmp, got, got_meta) = self.write_large_tmp(reader, meta.size)?;
+        if got != *id || got_meta != *meta {
             let _ = fs::remove_file(&tmp);
             return Err(StoreError::Corrupt {
                 id: *id,
-                reason: "the contents received don't match its ID".to_owned(),
+                reason: "the contents received don't match its ID, size, and SHA-256".to_owned(),
             });
         }
-        self.install_large(&tmp, id)?;
-        Ok(size)
+        self.install_large(&tmp, id, meta)
     }
 
     /// Writes `reader` to a temporary file, at most `max` + 1 bytes, and
-    /// returns it, the ID of what it holds, and how many bytes that is.
-    fn write_large_tmp(&self, reader: impl Read, max: u64) -> Result<(PathBuf, ObjectId, u64)> {
+    /// returns it, the ID of what it holds, and their size and SHA-256.
+    fn write_large_tmp(
+        &self,
+        reader: impl Read,
+        max: u64,
+    ) -> Result<(PathBuf, ObjectId, LargeMeta)> {
         let tmp = self
             .staging_dir()?
             .join(format!("large-{}", random_suffix()));
-        let mut reader = reader.take(max.saturating_add(1));
-        let result = (|| -> Result<(ObjectId, u64)> {
+        let reader = reader.take(max.saturating_add(1));
+        let result = (|| -> Result<(ObjectId, LargeMeta)> {
             let context = || format!("writing {}", tmp.display());
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)
                 .map_err(io_error(context()))?;
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(ObjectKind::Blob.name().as_bytes());
-            hasher.update(&[0]);
+            let mut reader = LargeHasher::new(reader);
             let mut buffer = vec![0; 1 << 20];
-            let mut size: u64 = 0;
             loop {
                 let read = match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -236,16 +243,14 @@ impl Store {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => return Err(io_error("reading a large file to store")(err)),
                 };
-                size += read as u64;
-                hasher.update(&buffer[..read]);
                 file.write_all(&buffer[..read])
                     .map_err(io_error(context()))?;
             }
             file.sync_all().map_err(io_error(context()))?;
-            Ok((ObjectId::from_bytes(*hasher.finalize().as_bytes()), size))
+            Ok(reader.finish())
         })();
         match result {
-            Ok((id, size)) => Ok((tmp, id, size)),
+            Ok((id, meta)) => Ok((tmp, id, meta)),
             Err(err) => {
                 let _ = fs::remove_file(&tmp);
                 Err(err)
@@ -253,9 +258,9 @@ impl Store {
         }
     }
 
-    /// Moves a temporary file whose contents hash to `id` into place,
-    /// replacing whatever is there.
-    fn install_large(&self, tmp: &Path, id: &ObjectId) -> Result<()> {
+    /// Moves a temporary file whose contents hash to `id`, with `meta`, into
+    /// place, replacing whatever is there.
+    fn install_large(&self, tmp: &Path, id: &ObjectId, meta: &LargeMeta) -> Result<()> {
         let path = self.large_path(id);
         let dir = path.parent().expect("large paths have a parent");
         let stored = (|| -> Result<()> {
@@ -265,8 +270,118 @@ impl Store {
         })();
         if stored.is_err() {
             let _ = fs::remove_file(tmp);
+            return stored;
         }
-        stored
+        // After the rename, which changes the file's ctime. Without a
+        // record, the next use reads the contents again, so failing to
+        // write one loses nothing.
+        if let Ok(Some(stamp)) = self.large_stamp(id) {
+            let _ = self.write_large_meta(id, meta, &stamp);
+        }
+        Ok(())
+    }
+
+    fn large_meta_path(&self, id: &ObjectId) -> PathBuf {
+        let mut path = self.large_path(id).into_os_string();
+        path.push(".meta");
+        PathBuf::from(path)
+    }
+
+    /// The stored file's identity and times, which change whenever anything
+    /// writes or replaces it, or `None` if it isn't a regular file here.
+    fn large_stamp(&self, id: &ObjectId) -> Result<Option<LargeStamp>> {
+        use std::os::unix::fs::MetadataExt;
+
+        match fs::symlink_metadata(self.large_path(id)) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(LargeStamp {
+                size: metadata.len(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime: (metadata.ctime(), metadata.ctime_nsec()),
+                mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            })),
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_error(format!("reading large file {id}"))(err)),
+        }
+    }
+
+    /// Records a large file's size and SHA-256 beside its contents, with
+    /// `stamp`, the contents' when they were checked against the ID. While
+    /// the stamp holds, the contents are as they were. This guards against
+    /// accidents, not tampering: whatever can write the store can write a
+    /// record too.
+    fn write_large_meta(&self, id: &ObjectId, meta: &LargeMeta, stamp: &LargeStamp) -> Result<()> {
+        let mut record = Vec::with_capacity(LARGE_META_LEN);
+        record.extend_from_slice(&meta.size.to_le_bytes());
+        record.extend_from_slice(&meta.sha256);
+        record.extend_from_slice(&stamp.dev.to_le_bytes());
+        record.extend_from_slice(&stamp.ino.to_le_bytes());
+        record.extend_from_slice(&stamp.ctime.0.to_le_bytes());
+        record.extend_from_slice(&stamp.ctime.1.to_le_bytes());
+        record.extend_from_slice(&stamp.mtime.0.to_le_bytes());
+        record.extend_from_slice(&stamp.mtime.1.to_le_bytes());
+        let tmp = self
+            .staging_dir()?
+            .join(format!("large-meta-{}", random_suffix()));
+        let path = self.large_meta_path(id);
+        let written = fs::write(&tmp, &record)
+            .and_then(|()| fs::rename(&tmp, &path))
+            .map_err(io_error(format!("writing {}", path.display())));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    /// The size and SHA-256 recorded for a stored large file, if the record
+    /// is for the contents there now.
+    fn recorded_large_meta(&self, id: &ObjectId) -> Result<Option<LargeMeta>> {
+        let Some(stamp) = self.large_stamp(id)? else {
+            return Ok(None);
+        };
+        let Ok(record) = fs::read(self.large_meta_path(id)) else {
+            return Ok(None);
+        };
+        let Ok(record) = <[u8; LARGE_META_LEN]>::try_from(record.as_slice()) else {
+            return Ok(None);
+        };
+        let u64_at = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().expect("8"));
+        let i64_at = |at: usize| i64::from_le_bytes(record[at..at + 8].try_into().expect("8"));
+        let recorded = LargeStamp {
+            size: u64_at(0),
+            dev: u64_at(40),
+            ino: u64_at(48),
+            ctime: (i64_at(56), i64_at(64)),
+            mtime: (i64_at(72), i64_at(80)),
+        };
+        Ok((recorded == stamp).then(|| LargeMeta {
+            size: recorded.size,
+            sha256: record[8..40].try_into().expect("32 bytes"),
+        }))
+    }
+
+    /// A stored large file's size and SHA-256, for its entry, and whether
+    /// its contents match its ID. Contents stored and not changed since
+    /// aren't read again; others are read whole and checked, and a record
+    /// is written for next time. Fails with `NotFound` if it isn't here,
+    /// and `Corrupt` if its contents don't match.
+    pub fn large_meta(&self, id: &ObjectId) -> Result<LargeMeta> {
+        if let Some(meta) = self.recorded_large_meta(id)? {
+            return Ok(meta);
+        }
+        let before = self.large_stamp(id)?;
+        let mut contents = self.open_large(id)?;
+        io::copy(&mut contents, &mut io::sink())
+            .map_err(io_error(format!("reading large file {id}")))?;
+        let meta = contents.finish()?;
+        // Recorded only if nothing changed the file while it was read.
+        if let Some(before) = before
+            && self.large_stamp(id)? == Some(before)
+        {
+            let _ = self.write_large_meta(id, &meta, &before);
+        }
+        Ok(meta)
     }
 
     /// Opens a large file's stored contents, never through a symlink. A
@@ -334,6 +449,7 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
         };
+        let _ = fs::remove_file(self.large_meta_path(id));
         match fs::remove_file(&path) {
             Ok(()) => Ok(Some(size)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -934,26 +1050,86 @@ fn is_prefix_dir(entry: &fs::DirEntry) -> bool {
     named && entry.file_type().is_ok_and(|kind| kind.is_dir())
 }
 
+/// The ID, size, and SHA-256 an entry for a large file holding `contents`
+/// has.
+pub fn hash_large(contents: &[u8]) -> (ObjectId, LargeMeta) {
+    let mut hasher = LargeHasher::new(contents);
+    io::copy(&mut hasher, &mut io::sink()).expect("reading a slice can't fail");
+    hasher.finish()
+}
+
+/// How long a large file's record is: its size, SHA-256, and stamp.
+const LARGE_META_LEN: usize = 88;
+
+/// What identifies a stored large file's contents as they were written:
+/// replacing or writing to it changes its inode or ctime, which nothing
+/// short of root can set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LargeStamp {
+    size: u64,
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+/// Hashes what a reader gives, for a large file's ID, the blob ID, and its
+/// entry's size and SHA-256.
+struct LargeHasher<R> {
+    inner: R,
+    blake3: blake3::Hasher,
+    sha256: sha2::Sha256,
+    size: u64,
+}
+
+impl<R: Read> LargeHasher<R> {
+    fn new(inner: R) -> Self {
+        let mut blake3 = blake3::Hasher::new();
+        blake3.update(ObjectKind::Blob.name().as_bytes());
+        blake3.update(&[0]);
+        Self {
+            inner,
+            blake3,
+            sha256: sha2::Digest::new(),
+            size: 0,
+        }
+    }
+
+    fn finish(self) -> (ObjectId, LargeMeta) {
+        let id = ObjectId::from_bytes(*self.blake3.finalize().as_bytes());
+        let meta = LargeMeta {
+            size: self.size,
+            sha256: sha2::Digest::finalize(self.sha256).into(),
+        };
+        (id, meta)
+    }
+}
+
+impl<R: Read> Read for LargeHasher<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.blake3.update(&buf[..read]);
+        sha2::Digest::update(&mut self.sha256, &buf[..read]);
+        self.size += read as u64;
+        Ok(read)
+    }
+}
+
 /// Reads a large file's contents, and checks they match the ID once read.
 pub struct LargeReader {
     id: ObjectId,
     size: u64,
-    inner: Box<dyn Read + Send>,
-    hasher: blake3::Hasher,
+    inner: LargeHasher<Box<dyn Read + Send>>,
 }
 
 impl LargeReader {
     /// Reads `inner`, which should hold the large file `id`, of `size`
     /// bytes.
     pub fn new(id: ObjectId, size: u64, inner: Box<dyn Read + Send>) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(ObjectKind::Blob.name().as_bytes());
-        hasher.update(&[0]);
         Self {
             id,
             size,
-            inner,
-            hasher,
+            inner: LargeHasher::new(inner),
         }
     }
 
@@ -963,10 +1139,11 @@ impl LargeReader {
     }
 
     /// Fails unless everything read so far, which must be everything,
-    /// matches the ID.
-    pub fn finish(self) -> Result<()> {
-        if ObjectId::from_bytes(*self.hasher.finalize().as_bytes()) == self.id {
-            Ok(())
+    /// matches the ID. Returns the contents' size and SHA-256.
+    pub fn finish(self) -> Result<LargeMeta> {
+        let (id, meta) = self.inner.finish();
+        if id == self.id {
+            Ok(meta)
         } else {
             Err(StoreError::Corrupt {
                 id: self.id,
@@ -978,15 +1155,71 @@ impl LargeReader {
 
 impl Read for LargeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.inner.read(buf)?;
-        self.hasher.update(&buf[..read]);
-        Ok(read)
+        self.inner.read(buf)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_files_record_is_trusted_only_while_its_contents_are_untouched() {
+        let (_dir, store) = store();
+        let (id, meta) = store.write_large_from(&b"large contents"[..]).unwrap();
+        assert_eq!((id, meta), hash_large(b"large contents"));
+        assert_eq!(store.recorded_large_meta(&id).unwrap(), Some(meta));
+        assert_eq!(store.large_meta(&id).unwrap(), meta);
+
+        // A record saying otherwise is believed while the stamp holds...
+        let mut record = fs::read(store.large_meta_path(&id)).unwrap();
+        record[8] ^= 1;
+        fs::write(store.large_meta_path(&id), &record).unwrap();
+        assert_ne!(store.large_meta(&id).unwrap(), meta);
+        // ...but contents written since are read again, and found damaged.
+        fs::write(store.large_path(&id), b"large Contents").unwrap();
+        assert!(matches!(
+            store.large_meta(&id),
+            Err(StoreError::Corrupt { .. })
+        ));
+        // Stored again, they're repaired, with a new record.
+        store.write_large_from(&b"large contents"[..]).unwrap();
+        assert_eq!(store.large_meta(&id).unwrap(), meta);
+
+        // Without a record, the contents are read, and a record written.
+        fs::remove_file(store.large_meta_path(&id)).unwrap();
+        assert_eq!(store.large_meta(&id).unwrap(), meta);
+        assert_eq!(store.recorded_large_meta(&id).unwrap(), Some(meta));
+
+        store.delete_large(&id).unwrap();
+        assert!(!store.large_meta_path(&id).exists());
+        assert!(matches!(
+            store.large_meta(&id),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_download_reads_no_more_than_its_entry_says() {
+        let (_dir, store) = store();
+        let (id, meta) = hash_large(b"exact");
+        let longer = b"exact, and then some more".repeat(1000);
+        assert!(
+            store
+                .write_large_expecting(&id, &meta, &longer[..], u64::MAX)
+                .is_err()
+        );
+        assert!(!store.contains_large(&id));
+        let too_small = LargeMeta { size: 5, ..meta };
+        assert!(matches!(
+            store.write_large_expecting(&id, &too_small, &b"exact"[..], 4),
+            Err(StoreError::TooLarge { .. })
+        ));
+        store
+            .write_large_expecting(&id, &meta, &b"exact"[..], 5)
+            .unwrap();
+        assert_eq!(store.large_meta(&id).unwrap(), meta);
+    }
     use crate::object::{EntryKind, Tree, TreeEntry};
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -1131,6 +1364,7 @@ mod tests {
             name: b"file".to_vec(),
             kind: EntryKind::File,
             id: ObjectId::ROOT,
+            large: None,
         }])
         .unwrap();
         let tree_id = store.write(&tree).unwrap();

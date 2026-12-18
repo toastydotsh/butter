@@ -193,6 +193,27 @@ pub struct TreeEntry {
     pub name: Vec<u8>,
     pub kind: EntryKind,
     pub id: ObjectId,
+    /// A large file's size and SHA-256, which an entry has exactly when its
+    /// kind is a large file's.
+    pub large: Option<LargeMeta>,
+}
+
+/// What a large file's entry records besides its ID: its size, so a client
+/// knows what a download costs before it starts, and its contents' SHA-256,
+/// which Git LFS names it by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LargeMeta {
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+impl LargeMeta {
+    pub fn sha256_hex(&self) -> String {
+        self.sha256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 /// A directory listing, sorted by name with no duplicates.
@@ -213,6 +234,12 @@ impl Tree {
             validate_name(&entry.name).map_err(|err| DecodeError::new(err.to_string()))?;
             // Empty directories aren't tracked, so each set of files has
             // exactly one tree.
+            if entry.kind.is_large() != entry.large.is_some() {
+                return Err(DecodeError::new(format!(
+                    "entry {} has a large file's size and SHA-256 only if it's a large file",
+                    String::from_utf8_lossy(&entry.name)
+                )));
+            }
             if entry.kind == EntryKind::Tree && entry.id == empty_tree {
                 return Err(DecodeError::new(format!(
                     "directory {} is empty",
@@ -260,6 +287,10 @@ impl StoredObject for Tree {
             w.u8(entry.kind.tag());
             w.bytes(&entry.name);
             w.object_id(&entry.id);
+            if let Some(large) = &entry.large {
+                w.varint(large.size);
+                w.array(&large.sha256);
+            }
         }
         w.into_bytes()
     }
@@ -275,7 +306,20 @@ impl StoredObject for Tree {
                 .ok_or_else(|| DecodeError::new("unknown tree entry kind"))?;
             let name = r.bytes()?.to_vec();
             let id = r.object_id()?;
-            entries.push(TreeEntry { name, kind, id });
+            let large = if kind.is_large() {
+                Some(LargeMeta {
+                    size: r.varint()?,
+                    sha256: r.array()?,
+                })
+            } else {
+                None
+            };
+            entries.push(TreeEntry {
+                name,
+                kind,
+                id,
+                large,
+            });
         }
         r.finish()?;
         Self::from_sorted(entries)
@@ -765,6 +809,8 @@ mod tests {
             Just(EntryKind::Executable),
             Just(EntryKind::Symlink),
             Just(EntryKind::Tree),
+            Just(EntryKind::LargeFile),
+            Just(EntryKind::LargeExecutable),
         ]
     }
 
@@ -782,11 +828,20 @@ mod tests {
     proptest! {
         #[test]
         fn tree_round_trips(
-            entries in prop::collection::btree_map(arb_name(), (arb_kind(), arb_id()), 0..20)
+            entries in prop::collection::btree_map(
+                arb_name(),
+                (arb_kind(), arb_id(), any::<u64>(), any::<[u8; 32]>()),
+                0..20,
+            )
         ) {
             let entries = entries
                 .into_iter()
-                .map(|(name, (kind, id))| TreeEntry { name, kind, id })
+                .map(|(name, (kind, id, size, sha256))| TreeEntry {
+                    name,
+                    kind,
+                    id,
+                    large: kind.is_large().then_some(LargeMeta { size, sha256 }),
+                })
                 .collect();
             let tree = Tree::new(entries).unwrap();
             prop_assert_eq!(Tree::decode(&tree.encode()).unwrap(), tree);
@@ -854,6 +909,7 @@ mod tests {
             name: name.to_vec(),
             kind: EntryKind::File,
             id: id(1),
+            large: None,
         };
         assert!(Tree::new(vec![entry(b"a"), entry(b"a")]).is_err());
 
@@ -906,6 +962,7 @@ mod tests {
             name: b"empty".to_vec(),
             kind: EntryKind::Tree,
             id: Tree::empty_id(),
+            large: None,
         };
         assert!(Tree::new(vec![entry]).is_err());
     }

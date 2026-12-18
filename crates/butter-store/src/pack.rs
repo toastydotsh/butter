@@ -401,6 +401,7 @@ mod tests {
             name: b"hello.txt".to_vec(),
             kind: EntryKind::File,
             id: blob_id,
+            large: None,
         }])
         .unwrap();
         let person = Signature {
