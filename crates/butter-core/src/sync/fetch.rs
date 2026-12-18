@@ -321,6 +321,7 @@ impl ReadAhead {
     fn new(mut inner: Box<dyn Read + Send>) -> ReadAhead {
         let (sender, blocks) = std::sync::mpsc::sync_channel(Self::AHEAD);
         std::thread::spawn(move || {
+            let _downloading = crate::trace::span("fetch: download");
             loop {
                 let mut block = vec![0u8; Self::BLOCK];
                 let mut filled = 0;

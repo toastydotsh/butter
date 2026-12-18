@@ -369,9 +369,13 @@ pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
 }
 
 pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
+    let opening = butter_core::trace::span("push: open");
     let mut repo = ui::open_repo_to_read(global)?;
+    drop(opening);
     let https = https_for(&repo, &args.remote)?;
+    let signing = butter_core::trace::span("push: sign in");
     let client = connect(&repo, &args.remote, &https, true)?;
+    drop(signing);
     if !args.bookmarks.is_empty() {
         push_bookmarks(&mut repo, &client, &args)?;
     }

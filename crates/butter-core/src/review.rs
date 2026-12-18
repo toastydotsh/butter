@@ -269,6 +269,11 @@ impl Importer {
     }
 }
 
+/// Whether the repository has stored any review at all.
+pub fn any(repo: &Repo) -> bool {
+    fs::read_dir(reviews_dir(repo)).is_ok_and(|mut entries| entries.next().is_some())
+}
+
 /// The review files that cover `commit` and verify against the trusted
 /// reviewers, exactly as stored, for pushing.
 pub fn files(repo: &Repo, commit: &Commit) -> Result<Vec<String>> {
