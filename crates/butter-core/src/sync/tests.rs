@@ -235,6 +235,73 @@ fn a_clone_checks_out_the_hosts_default_bookmark() {
 }
 
 #[test]
+fn a_large_fetch_is_stored_as_one_pack_and_checks_out() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let mut source = init_with_origin(source_dir.path(), None);
+    for n in 0..600 {
+        std::fs::write(
+            source_dir.path().join(format!("file-{n:03}.txt")),
+            format!("contents of file {n}\n").repeat(n % 20 + 1),
+        )
+        .unwrap();
+    }
+    snapshot(&mut source).unwrap();
+    let main = source.working_copy_commit_id().unwrap();
+    bookmark::set(&mut source, "main", main).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let script = Script::default()
+        .json(200, bookmarks_json(&main))
+        .pack(pack_of(&source, &main));
+    fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+
+    // One pack rather than a file for each of the 602 objects.
+    assert_eq!(repo.store().pack_stats().0, 1);
+    let loose = walkdir(&dir.path().join(".butter/store/objects"));
+    assert!(loose < 50, "{loose} objects got their own files");
+    assert!(crate::verify::verify(&repo).unwrap().problems.is_empty());
+
+    super::clone::finish(&mut repo, "origin", None, Some("main"), &mut |_, _| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("file-007.txt")).unwrap(),
+        "contents of file 7\n".repeat(8)
+    );
+
+    // Fetching again brings nothing and adds no pack.
+    let script = Script::default()
+        .json(200, bookmarks_json(&main))
+        .pack(PackWriter::new(Vec::new()).unwrap().finish().unwrap());
+    fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(repo.store().pack_stats().0, 1);
+
+    // Collection lists packed objects with the rest and keeps what's in use.
+    let collected = crate::gc::collect(&mut repo, 100).unwrap();
+    assert_eq!(collected.deleted_objects, 0);
+    assert_eq!(repo.store().pack_stats().0, 1);
+    assert!(crate::verify::verify(&repo).unwrap().problems.is_empty());
+}
+
+fn walkdir(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    if entry.path().is_dir() {
+                        walkdir(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
 fn cloning_a_repository_with_no_bookmarks_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut repo = init_with_origin(dir.path(), None);

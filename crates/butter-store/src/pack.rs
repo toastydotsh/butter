@@ -8,6 +8,8 @@
 //! object has an ID it doesn't.
 
 use std::io::{self, Read, Write};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::id::{ChangeId, ObjectId};
@@ -213,18 +215,20 @@ impl<R: Read> Source<R> {
 
     /// A minimally encoded LEB128 varint of at most 10 bytes.
     fn varint(&mut self) -> Result<u64, PackError> {
-        let mut bytes = Vec::with_capacity(10);
+        let mut bytes = [0u8; 10];
+        let mut len = 0;
         loop {
             let byte = self.u8()?;
-            bytes.push(byte);
+            bytes[len] = byte;
+            len += 1;
             if byte & 0x80 == 0 {
                 break;
             }
-            if bytes.len() == 10 {
+            if len == 10 {
                 return Err(invalid("a varint is too long"));
             }
         }
-        let mut reader = Reader::new(&bytes);
+        let mut reader = Reader::new(&bytes[..len]);
         let value = reader.varint()?;
         reader.finish()?;
         Ok(value)
@@ -244,22 +248,176 @@ impl<R: Read> Source<R> {
     }
 }
 
+/// An entry as the reading thread hands it on: an object still to be
+/// checked and hashed, or an entry that's ready.
+enum Raw {
+    Object { kind: ObjectKind, body: Vec<u8> },
+    Ready(Entry),
+}
+
+/// What the reading thread and the checkers send the caller's thread.
+enum Message {
+    Batch(u64, Result<Vec<Entry>, PackError>),
+    /// The pack ended, after this many batches.
+    End(u64, Result<(), PackError>),
+}
+
+/// Entries gathered to be checked together, so threads trade a few large
+/// messages instead of one per object.
+struct Batcher<'a> {
+    items: Vec<Raw>,
+    bytes: usize,
+    sent: u64,
+    out: &'a SyncSender<(u64, Vec<Raw>)>,
+}
+
+/// About how many bytes of entries go in one batch.
+const BATCH_BYTES: usize = 1 << 20;
+const BATCH_ENTRIES: usize = 1024;
+
+impl Batcher<'_> {
+    fn push(&mut self, raw: Raw, size: usize) -> Result<(), PackError> {
+        self.items.push(raw);
+        self.bytes += size;
+        if self.bytes >= BATCH_BYTES || self.items.len() >= BATCH_ENTRIES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn ready(&mut self, entry: Entry, size: usize) -> Result<(), PackError> {
+        self.push(Raw::Ready(entry), size)
+    }
+
+    fn flush(&mut self) -> Result<(), PackError> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(&mut self.items);
+        self.bytes = 0;
+        self.out
+            .send((self.sent, items))
+            // The caller's thread stopped, and reports why.
+            .map_err(|_| invalid("reading stopped early"))?;
+        self.sent += 1;
+        Ok(())
+    }
+}
+
+/// Checks a batch's objects against format.md and computes their IDs.
+fn check_batch(items: Vec<Raw>) -> Result<Vec<Entry>, PackError> {
+    items
+        .into_iter()
+        .map(|raw| match raw {
+            Raw::Ready(entry) => Ok(entry),
+            Raw::Object { kind, body } => {
+                match kind {
+                    ObjectKind::Tree => drop(Tree::decode(&body)?),
+                    ObjectKind::Commit => drop(Commit::decode(&body)?),
+                    _ => {}
+                }
+                let id = ObjectId::hash(kind, &body);
+                Ok(Entry::Object { id, kind, body })
+            }
+        })
+        .collect()
+}
+
 /// Reads and checks a pack, calling `visit` with each entry in order.
 ///
 /// Entries are checked one at a time; the checksum is only known at the end.
 /// Callers may store objects as they arrive, since each is checked against
 /// its own ID, but MUST NOT act on the pack, such as by moving a bookmark,
 /// unless this returns `Ok`.
+///
+/// One thread decompresses the pack and splits it into entries, several
+/// check and hash objects, and `visit` runs on the caller's thread.
 pub fn read(
-    input: impl Read,
+    input: impl Read + Send,
     limits: &Limits,
     mut visit: impl FnMut(Entry) -> Result<(), PackError>,
 ) -> Result<(), PackError> {
+    let checkers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    std::thread::scope(|scope| {
+        let (raw_sender, raw_receiver) = sync_channel::<(u64, Vec<Raw>)>(checkers * 2);
+        let raw_receiver = Arc::new(Mutex::new(raw_receiver));
+        let (sender, receiver) = sync_channel::<Message>(checkers * 2);
+        for _ in 0..checkers {
+            let raw_receiver = raw_receiver.clone();
+            let sender = sender.clone();
+            scope.spawn(move || {
+                loop {
+                    let next = raw_receiver
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .recv();
+                    let Ok((sequence, items)) = next else { break };
+                    if sender
+                        .send(Message::Batch(sequence, check_batch(items)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(raw_receiver);
+        scope.spawn(move || {
+            let mut batch = Batcher {
+                items: Vec::new(),
+                bytes: 0,
+                sent: 0,
+                out: &raw_sender,
+            };
+            let result = split(input, limits, &mut batch).and_then(|()| batch.flush());
+            let _ = sender.send(Message::End(batch.sent, result));
+        });
+
+        let mut seen = crate::IdSet::default();
+        let mut waiting = std::collections::BTreeMap::new();
+        let mut next = 0u64;
+        let mut end = None;
+        loop {
+            while let Some(checked) = waiting.remove(&next) {
+                let entries: Vec<Entry> = checked?;
+                for entry in entries {
+                    if let Entry::Object { id, .. } = &entry
+                        && !seen.insert(*id)
+                    {
+                        return Err(invalid(format!("object {} appears twice", id.to_hex())));
+                    }
+                    visit(entry)?;
+                }
+                next += 1;
+            }
+            if let Some((batches, _)) = &end
+                && next == *batches
+            {
+                return end.take().expect("the end was just seen").1;
+            }
+            match receiver.recv() {
+                Ok(Message::Batch(sequence, checked)) => {
+                    waiting.insert(sequence, checked);
+                }
+                Ok(Message::End(batches, result)) => end = Some((batches, result)),
+                Err(_) => return Err(invalid("reading stopped early")),
+            }
+        }
+    })
+}
+
+/// Decompresses a pack and splits it into entries, checking its framing,
+/// limits, and checksum.
+fn split(input: impl Read, limits: &Limits, batch: &mut Batcher) -> Result<(), PackError> {
     let mut decoder = zstd::Decoder::new(input)?;
     decoder.window_log_max(MAX_WINDOW_LOG)?;
     let decoder = decoder.single_frame();
     let mut source = Source {
-        inner: decoder,
+        // Entries are read a few bytes at a time.
+        inner: io::BufReader::with_capacity(1 << 20, decoder),
         hasher: blake3::Hasher::new(),
         read: 0,
         limit: limits.max_pack_bytes,
@@ -271,7 +429,6 @@ pub fn read(
         return Err(invalid("it doesn't start with the pack magic number"));
     }
     let mut objects = 0u64;
-    let mut seen = std::collections::HashSet::new();
     let mut segments = std::collections::HashSet::new();
     loop {
         match source.u8()? {
@@ -298,16 +455,7 @@ pub fn read(
                     )));
                 }
                 let body = source.bytes(len)?;
-                match kind {
-                    ObjectKind::Tree => drop(Tree::decode(&body)?),
-                    ObjectKind::Commit => drop(Commit::decode(&body)?),
-                    _ => {}
-                }
-                let id = ObjectId::hash(kind, &body);
-                if !seen.insert(id) {
-                    return Err(invalid(format!("object {} appears twice", id.to_hex())));
-                }
-                visit(Entry::Object { id, kind, body })?;
+                batch.push(Raw::Object { kind, body }, len as usize)?;
             }
             ENTRY_REVIEW => {
                 let len = source.varint()?;
@@ -316,7 +464,7 @@ pub fn read(
                 }
                 let file = String::from_utf8(source.bytes(len)?)
                     .map_err(|_| invalid("a review isn't UTF-8"))?;
-                visit(Entry::Review(file))?;
+                batch.ready(Entry::Review(file), len as usize)?;
             }
             ENTRY_TIMELINE => {
                 let mut change = [0; ChangeId::LEN];
@@ -366,10 +514,13 @@ pub fn read(
                         return Err(invalid("a redaction points outside its segment"));
                     }
                 }
-                visit(Entry::Timeline {
-                    change: ChangeId::from_bytes(change),
-                    events,
-                })?;
+                batch.ready(
+                    Entry::Timeline {
+                        change: ChangeId::from_bytes(change),
+                        events,
+                    },
+                    total as usize,
+                )?;
             }
             other => return Err(invalid(format!("unknown entry type {other}"))),
         }

@@ -326,6 +326,31 @@ impl StoredObject for Tree {
     }
 }
 
+impl Tree {
+    /// The object each entry of an encoded tree refers to, without building
+    /// the tree. The body must be one [`Tree::decode`] accepts; this skips
+    /// its checks of names and order.
+    pub fn references(body: &[u8]) -> Result<Vec<(ObjectId, EntryKind)>, DecodeError> {
+        let mut r = Reader::new(body);
+        r.version(FORMAT_VERSION)?;
+        let count = r.count(3 + ObjectId::LEN)?;
+        let mut references = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = EntryKind::from_tag(r.u8()?)
+                .ok_or_else(|| DecodeError::new("unknown tree entry kind"))?;
+            r.bytes()?;
+            let id = r.object_id()?;
+            if kind.is_large() {
+                r.varint()?;
+                r.array::<32>()?;
+            }
+            references.push((id, kind));
+        }
+        r.finish()?;
+        Ok(references)
+    }
+}
+
 /// Who made a commit or operation, and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signature {

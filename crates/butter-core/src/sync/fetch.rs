@@ -87,7 +87,9 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         .unwrap_or(DEFAULT_MAX_FETCH_GIB);
     let mut budget = gib.saturating_mul(1 << 30);
     // Other people's split pushes in progress aren't anyone's work yet.
+    let listing = crate::trace::span("fetch: list bookmarks");
     let listed = client.bookmarks_and_default()?;
+    drop(listing);
     let bookmarks: BTreeMap<String, ObjectId> = listed
         .bookmarks
         .into_iter()
@@ -130,7 +132,8 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         wants.chunks(MAX_WANTS).collect()
     };
     for batch in batches {
-        let pack = client.fetch(batch, &haves, &reviews_for)?;
+        let _reading = crate::trace::span("fetch: receive pack");
+        let pack = ReadAhead::new(client.fetch(batch, &haves, &reviews_for)?);
         let received = receive(repo, pack, batch, budget).map_err(|err| match err {
             Error::Sync(message) if message.contains("over the limit") => Error::Sync(format!(
                 "{message}; this fetch is larger than {gib} GiB, so raise `[sync] max_fetch_gib` \
@@ -142,6 +145,7 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         fetched.objects += received.objects;
         fetched.reviews += received.reviews;
     }
+    let checking = crate::trace::span("fetch: check bookmarks");
     // Every bookmark must point at a stored commit, or recording it would
     // leave the repository unable to list its commits.
     for target in bookmarks.values() {
@@ -169,6 +173,7 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
             });
         }
     }
+    drop(checking);
     for (name, old) in &before {
         if !bookmarks.contains_key(name) {
             fetched.moved.push(Moved {
@@ -179,6 +184,7 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
             });
         }
     }
+    let _recording = crate::trace::span("fetch: make durable and record");
     if !fetched.moved.is_empty() {
         // Under the remote's lock, so a push or a removal of the remote
         // since the fetch began isn't overwritten with an older listing.
@@ -248,18 +254,17 @@ pub(crate) fn references(kind: ObjectKind, body: &[u8]) -> Result<Vec<(ObjectId,
         Error::Sync(format!("a received object is invalid: {err}"))
     };
     Ok(match kind {
-        ObjectKind::Tree => Tree::decode(body)
+        ObjectKind::Tree => Tree::references(body)
             .map_err(damaged)?
-            .entries()
-            .iter()
+            .into_iter()
             // A large file's contents never come in a pack.
-            .filter(|entry| !entry.kind.is_large())
-            .map(|entry| {
-                let kind = match entry.kind {
+            .filter(|(_, kind)| !kind.is_large())
+            .map(|(id, kind)| {
+                let kind = match kind {
                     EntryKind::Tree => ObjectKind::Tree,
                     _ => ObjectKind::Blob,
                 };
-                (entry.id, kind)
+                (id, kind)
             })
             .collect(),
         ObjectKind::Commit => {
@@ -278,6 +283,85 @@ pub(crate) fn references(kind: ObjectKind, body: &[u8]) -> Result<Vec<(ObjectId,
     })
 }
 
+/// Reads a response on its own thread, a little ahead of whoever reads
+/// this, so receiving and decrypting it don't wait for decompression.
+struct ReadAhead {
+    blocks: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    current: Vec<u8>,
+    at: usize,
+}
+
+impl ReadAhead {
+    const BLOCK: usize = 256 << 10;
+    /// Blocks waiting to be read: 16 MiB.
+    const AHEAD: usize = 64;
+
+    fn new(mut inner: Box<dyn Read + Send>) -> ReadAhead {
+        let (sender, blocks) = std::sync::mpsc::sync_channel(Self::AHEAD);
+        std::thread::spawn(move || {
+            loop {
+                let mut block = vec![0u8; Self::BLOCK];
+                let mut filled = 0;
+                let mut ended = false;
+                while filled < block.len() {
+                    match inner.read(&mut block[filled..]) {
+                        Ok(0) => {
+                            ended = true;
+                            break;
+                        }
+                        Ok(read) => filled += read,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(err) => {
+                            block.truncate(filled);
+                            let _ = sender.send(Ok(block));
+                            let _ = sender.send(Err(err));
+                            return;
+                        }
+                    }
+                }
+                block.truncate(filled);
+                // The reader stopped early, such as on a bad pack.
+                if (!block.is_empty() && sender.send(Ok(block)).is_err()) || ended {
+                    return;
+                }
+            }
+        });
+        ReadAhead {
+            blocks,
+            current: Vec::new(),
+            at: 0,
+        }
+    }
+}
+
+impl Read for ReadAhead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.current.len() {
+            match self.blocks.recv() {
+                Ok(Ok(block)) => {
+                    self.current = block;
+                    self.at = 0;
+                }
+                Ok(Err(err)) => return Err(err),
+                // The response ended.
+                Err(_) => return Ok(0),
+            }
+        }
+        let count = buf.len().min(self.current.len() - self.at);
+        buf[..count].copy_from_slice(&self.current[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+}
+
+/// How many recently looked-up objects [`receive`] remembers.
+const RECENT_SLOTS: usize = 1 << 16;
+
+fn recent_slot(id: &ObjectId) -> usize {
+    let bytes = id.as_bytes();
+    (usize::from(bytes[8]) | usize::from(bytes[9]) << 8) & (RECENT_SLOTS - 1)
+}
+
 /// Reads a fetch pack, checks it as `docs/protocol.md` requires, and stages
 /// its objects and stores its reviews. Every object must refer only to
 /// objects earlier in the pack or already stored, with the right kinds, and
@@ -285,14 +369,23 @@ pub(crate) fn references(kind: ObjectKind, body: &[u8]) -> Result<Vec<(ObjectId,
 /// caller discards what was staged.
 pub(crate) fn receive(
     repo: &Repo,
-    pack: impl Read,
+    pack: impl Read + Send,
     wants: &[ObjectId],
     budget: u64,
 ) -> Result<Received> {
-    let mut objects: HashMap<ObjectId, (ObjectKind, Vec<ObjectId>)> = HashMap::new();
+    // The pack's objects in the order they came, by number: each one's ID,
+    // kind, and the earlier objects it refers to. Numbers, not IDs, keep
+    // this small for a pack with millions of references.
+    let mut numbers: butter_store::IdMap<u32> = butter_store::IdMap::default();
+    let mut kinds: Vec<ObjectKind> = Vec::new();
+    let mut refs: Vec<u32> = Vec::new();
+    let mut refs_end: Vec<u32> = Vec::new();
+    // Versions of a tree name mostly the same objects, so the last few
+    // looked up are found without the big table.
+    let mut recent: Vec<(ObjectId, u32)> = vec![(ObjectId::ROOT, u32::MAX); RECENT_SLOTS];
     // Objects the client already had. A host may send them again; they
     // don't need to be reachable through the pack.
-    let mut already_had: HashSet<ObjectId> = HashSet::new();
+    let mut already_had: Vec<u32> = Vec::new();
     let importer = review::Importer::new(repo)?;
     let mut reviews: Vec<(review::Payload, String)> = Vec::new();
     let mut reviews_per_change: HashMap<butter_store::ChangeId, usize> = HashMap::new();
@@ -303,20 +396,37 @@ pub(crate) fn receive(
     let mut review_entries = 0usize;
     let mut seen_reviews: HashSet<blake3::Hash> = HashSet::new();
     let store = repo.store();
+    // Many objects go into one local pack rather than a file each.
+    let mut received = store.receive();
+    let fresh = received.into_empty_store();
     let result = pack::read(pack, &fetch_limits(budget), |entry| {
         match entry {
             Entry::Object { id, kind, body } => {
-                let refs =
+                let references =
                     references(kind, &body).map_err(|err| PackError::Invalid(err.to_string()))?;
-                reference_count += refs.len();
+                reference_count += references.len();
                 if reference_count > MAX_REFERENCES {
                     return Err(PackError::TooLarge(
                         "too many objects to check in one fetch".to_owned(),
                     ));
                 }
-                for (target, expected) in &refs {
-                    let ok = match objects.get(target) {
-                        Some((found, _)) => found == expected,
+                let number = kinds.len() as u32;
+                for (target, expected) in &references {
+                    let slot = recent_slot(target);
+                    let earlier = if recent[slot].0 == *target && recent[slot].1 < number {
+                        Some(recent[slot].1)
+                    } else {
+                        let found = numbers.get(target).copied();
+                        if let Some(found) = found {
+                            recent[slot] = (*target, found);
+                        }
+                        found
+                    };
+                    let ok = match earlier {
+                        Some(earlier) => {
+                            refs.push(earlier);
+                            kinds[earlier as usize] == *expected
+                        }
                         None => {
                             let found = *stored_kinds
                                 .entry(*target)
@@ -335,14 +445,16 @@ pub(crate) fn receive(
                         )));
                     }
                 }
-                if store.contains(&id) {
-                    already_had.insert(id);
+                if !fresh && store.contains(&id) {
+                    already_had.push(number);
                 }
                 bytes += body.len() as u64;
-                store
-                    .write_received(kind, &body)
+                numbers.insert(id, number);
+                kinds.push(kind);
+                refs_end.push(refs.len() as u32);
+                received
+                    .add_hashed(id, kind, body)
                     .map_err(|err| PackError::Invalid(err.to_string()))?;
-                objects.insert(id, (kind, refs.into_iter().map(|(id, _)| id).collect()));
             }
             Entry::Review(file) => {
                 review_entries += 1;
@@ -377,29 +489,40 @@ pub(crate) fn receive(
     result.map_err(|err| Error::Sync(format!("the host sent a bad pack: {err}")))?;
 
     // Every object must be reachable from what was asked for.
-    let mut reachable: HashSet<ObjectId> = HashSet::new();
-    let mut pending: Vec<ObjectId> = wants.to_vec();
-    while let Some(id) = pending.pop() {
-        if let Some((_, refs)) = objects.get(&id)
-            && reachable.insert(id)
-        {
-            pending.extend(refs.iter().copied());
+    let mut reachable = vec![false; kinds.len()];
+    let mut pending: Vec<u32> = wants
+        .iter()
+        .filter_map(|want| numbers.get(want).copied())
+        .collect();
+    while let Some(number) = pending.pop() {
+        let at = number as usize;
+        if std::mem::replace(&mut reachable[at], true) {
+            continue;
         }
+        let start = if at == 0 {
+            0
+        } else {
+            refs_end[at - 1] as usize
+        };
+        pending.extend_from_slice(&refs[start..refs_end[at] as usize]);
     }
-    if objects
-        .keys()
-        .any(|id| !reachable.contains(id) && !already_had.contains(id))
-    {
+    for number in already_had {
+        reachable[number as usize] = true;
+    }
+    if reachable.iter().any(|reached| !reached) {
         return Err(Error::Sync(
             "the host sent objects that weren't asked for".to_owned(),
         ));
     }
+    let sealing = crate::trace::span("fetch: finish local pack");
+    received.seal()?;
+    drop(sealing);
 
     for (payload, file) in &reviews {
         importer.store(repo, payload, file)?;
     }
     Ok(Received {
-        objects: objects.len(),
+        objects: kinds.len(),
         reviews: reviews.len(),
         bytes,
     })

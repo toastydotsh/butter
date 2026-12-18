@@ -160,6 +160,7 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
     };
     // The bookmarks are recorded by now, so a problem with releases only
     // costs those.
+    let _releases = butter_core::trace::span("fetch: releases");
     let releases = match butter_core::sync::releases::fetch(repo, remote, &client) {
         Ok(releases) => releases,
         Err(err) => {

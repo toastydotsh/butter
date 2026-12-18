@@ -49,6 +49,7 @@ pub fn finish(
         .and_then(|marks| marks.get(name))
         .copied()
         .ok_or_else(|| Error::Sync(format!("{remote} has no bookmark named {name:?}")))?;
+    let _checkout = crate::trace::span("clone: check out");
     bookmark::set(repo, name, commit)?;
     // Such as getting the large files the checkout needs.
     before_checkout(repo, &commit)?;
