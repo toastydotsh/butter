@@ -55,7 +55,14 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             drop(repo);
             let description = edit_description(&change, text)?;
             repo = ui::open_repo(global)?;
-            id = resolve(&repo, &change.to_letters())?;
+            id = match resolve(&repo, &change.to_letters()) {
+                Ok(id) => id,
+                Err(err) => {
+                    // What was typed isn't lost.
+                    eprintln!("The description you wrote:\n{description}");
+                    return Err(err.into());
+                }
+            };
             description
         }
     };
