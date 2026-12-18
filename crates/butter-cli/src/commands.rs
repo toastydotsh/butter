@@ -16,6 +16,7 @@ pub mod redo;
 pub mod release;
 pub mod review;
 pub mod rewrite;
+pub mod setup;
 pub mod shell;
 pub mod status;
 pub mod sync;

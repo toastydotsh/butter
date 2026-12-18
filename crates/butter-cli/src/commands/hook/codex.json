@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "butter hook codex" }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "butter hook codex" }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "butter hook codex" }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "butter hook codex" }] }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "butter", "args": ["hook", "claude-code"] }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "butter", "args": ["hook", "claude-code"] }] }
+    ],
+    "PostToolUseFailure": [
+      { "hooks": [{ "type": "command", "command": "butter", "args": ["hook", "claude-code"] }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "butter", "args": ["hook", "claude-code"] }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "butter", "args": ["hook", "claude-code"] }] }
+    ]
+  }
+}

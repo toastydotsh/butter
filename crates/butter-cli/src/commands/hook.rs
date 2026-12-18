@@ -37,12 +37,52 @@ enum Command {
     Setup { harness: Harness },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Harness {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Harness {
     ClaudeCode,
     Codex,
     Opencode,
     Pi,
+}
+
+impl Harness {
+    pub(crate) const ALL: [Harness; 4] = [
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Opencode,
+        Harness::Pi,
+    ];
+
+    /// The harness's name, as people know it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => "Claude Code",
+            Harness::Codex => "Codex",
+            Harness::Opencode => "OpenCode",
+            Harness::Pi => "Pi",
+        }
+    }
+
+    /// How to set it up to record sessions, in prose.
+    fn instructions(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => include_str!("hook/claude-code.md"),
+            Harness::Codex => include_str!("hook/codex.md"),
+            Harness::Opencode => include_str!("hook/opencode.md"),
+            Harness::Pi => include_str!("hook/pi.md"),
+        }
+    }
+
+    /// What to add: hooks to merge into its config, as JSON, or a plugin
+    /// file to save.
+    pub(crate) fn payload(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => include_str!("hook/claude-code.json"),
+            Harness::Codex => include_str!("hook/codex.json"),
+            Harness::Opencode => include_str!("hook/opencode.ts"),
+            Harness::Pi => include_str!("hook/pi.ts"),
+        }
+    }
 }
 
 /// How long a hook waits for another command using the workspace before
@@ -466,13 +506,8 @@ fn butter_event(repo: &Repo, input: Input) -> Result<Option<Recording>> {
     Ok(Some(recording))
 }
 
-fn setup(harness: Harness) -> &'static str {
-    match harness {
-        Harness::ClaudeCode => include_str!("hook/claude-code.md"),
-        Harness::Codex => include_str!("hook/codex.md"),
-        Harness::Opencode => include_str!("hook/opencode.md"),
-        Harness::Pi => include_str!("hook/pi.md"),
-    }
+fn setup(harness: Harness) -> String {
+    format!("{}\n{}", harness.instructions(), harness.payload())
 }
 
 #[cfg(test)]

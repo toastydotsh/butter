@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use butter_core::Repo;
+use butter_core::config::SyncConfig;
 use ssh_key::{HashAlg, PublicKey};
 
 use crate::ui::printable;
@@ -95,19 +96,18 @@ impl Signer {
             Some(path) => Some(path.to_string_lossy().into_owned()),
             None => sync.key.clone(),
         };
-        let home = std::env::home_dir().context("can't find your home directory")?;
-        let agent = sync.agent.as_deref().map(|agent| expand_home(&home, agent));
+        Signer::from_config(sync, spec.as_deref())
+    }
+
+    /// The signer `[sync]` settings give, for the key `spec`.
+    pub fn from_config(sync: &SyncConfig, spec: Option<&str>) -> Result<Signer> {
+        let lookup = Lookup::from_config(sync)?;
+        let home = lookup.home.clone();
         let program = match &sync.program {
             Some(program) => expand_home(&home, program),
             None => PathBuf::from("ssh-keygen"),
         };
-        Signer::resolve(
-            spec.as_deref(),
-            agent,
-            program,
-            PathBuf::from("ssh-add"),
-            home,
-        )
+        Signer::resolve(spec, lookup.agent, program, lookup.ssh_add, home)
     }
 
     fn resolve(
@@ -256,7 +256,39 @@ impl Signer {
     }
 }
 
+/// A key in the agent, for choosing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentKey {
+    pub fingerprint: String,
+    /// Its comment, safe to print.
+    pub comment: String,
+}
+
+/// The keys the agent `[sync]` names, or `$SSH_AUTH_SOCK`, holds.
+pub fn agent_keys(sync: &SyncConfig) -> Vec<AgentKey> {
+    let Ok(lookup) = Lookup::from_config(sync) else {
+        return Vec::new();
+    };
+    lookup
+        .agent_keys()
+        .iter()
+        .map(|key| AgentKey {
+            fingerprint: fingerprint(key),
+            comment: printable(key.comment().as_str_lossy()),
+        })
+        .collect()
+}
+
 impl Lookup {
+    fn from_config(sync: &SyncConfig) -> Result<Lookup> {
+        let home = std::env::home_dir().context("can't find your home directory")?;
+        Ok(Lookup {
+            agent: sync.agent.as_deref().map(|agent| expand_home(&home, agent)),
+            ssh_add: PathBuf::from("ssh-add"),
+            home,
+        })
+    }
+
     /// The lines `ssh-add -L` lists. Empty if there's no agent, or it
     /// holds no keys.
     fn agent_lines(&self) -> Vec<String> {
