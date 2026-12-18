@@ -26,6 +26,7 @@ pub fn finish(
     chosen: Option<&str>,
     host_default: Option<&str>,
     before_checkout: &mut dyn FnMut(&Repo, &ObjectId) -> Result<()>,
+    checked_out: Option<super::fetch::CheckedOutAhead>,
 ) -> Result<Option<Cloned>> {
     let has_bookmarks = repo
         .view()
@@ -50,13 +51,27 @@ pub fn finish(
         .copied()
         .ok_or_else(|| Error::Sync(format!("{remote} has no bookmark named {name:?}")))?;
     let _checkout = crate::trace::span("clone: check out");
+    // Files written while the pack arrived are the checkout, if they are
+    // the commit's. A host that named another tree had the wrong files
+    // written, and none of them are kept: the caller removes them.
+    let tree = repo.read_commit(&commit)?.tree;
+    if checked_out.as_ref().is_some_and(|ahead| ahead.tree != tree) {
+        return Err(Error::Sync(format!(
+            "{remote} said {name} had another tree than it has, so the files written from \
+             it are the wrong ones"
+        )));
+    }
     let setting = crate::trace::span("clone: set the bookmark");
     bookmark::set(repo, name, commit)?;
     drop(setting);
-    // Such as getting the large files the checkout needs.
-    let preparing = crate::trace::span("clone: get large files");
-    before_checkout(repo, &commit)?;
-    drop(preparing);
+    match checked_out {
+        Some(ahead) => crate::working_copy::record_ahead(repo, ahead.tree, ahead.files)?,
+        None => {
+            // Such as getting the large files the checkout needs.
+            let _preparing = crate::trace::span("clone: get large files");
+            before_checkout(repo, &commit)?;
+        }
+    }
     new_on(repo, commit, String::new())?;
     Ok(Some(Cloned {
         bookmark: name.to_owned(),

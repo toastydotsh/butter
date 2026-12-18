@@ -5,6 +5,8 @@ mod journal;
 pub(crate) mod scan;
 mod state;
 
+use std::collections::BTreeMap;
+
 use butter_store::{Actor, Commit, Event, ObjectId, Operation, View};
 
 pub(crate) use checkout::{CHECKOUT_TMP_DIR, check_first_checkout};
@@ -601,6 +603,53 @@ pub fn update_files(repo: &Repo) -> Result<()> {
     };
     journal.save(repo.workspace_dir())?;
     finish_checkout(repo, &journal, Expect::Tracked)
+}
+
+/// Writes `tree`'s files into a workspace that has none, and returns what
+/// to record of them. For a clone, which does this while the rest of its
+/// pack arrives: nothing is recorded here, so until [`record_ahead`] the
+/// files aren't the workspace's.
+pub(crate) fn check_out_ahead(
+    store: &butter_store::Store,
+    root: &std::path::Path,
+    workspace_dir: &std::path::Path,
+    tree: &ObjectId,
+) -> Result<BTreeMap<Vec<u8>, FileState>> {
+    checkout::checkout(
+        store,
+        root,
+        workspace_dir,
+        &crate::repo::empty_tree_id(),
+        tree,
+        &BTreeMap::new(),
+        Expect::Tracked,
+    )
+}
+
+/// Whether the workspace has no files of its own yet, as a new clone's.
+pub(crate) fn is_empty(workspace_dir: &std::path::Path) -> bool {
+    State::load(workspace_dir)
+        .is_ok_and(|state| state.tree_id == crate::repo::empty_tree_id() && state.files.is_empty())
+        && matches!(Journal::load(workspace_dir), Ok(None))
+}
+
+/// Records that the files [`check_out_ahead`] wrote, `tree`'s, are the
+/// workspace's. The working-copy commit isn't changed: the caller moves it
+/// to one with that tree next.
+pub(crate) fn record_ahead(
+    repo: &Repo,
+    tree: ObjectId,
+    files: BTreeMap<Vec<u8>, FileState>,
+) -> Result<()> {
+    repo.check_locked("recording the files")?;
+    let state = State::load(repo.workspace_dir())?;
+    State {
+        commit_id: state.commit_id,
+        tree_id: tree,
+        snapshot_time_ns: state.snapshot_time_ns,
+        files,
+    }
+    .save(repo.workspace_dir())
 }
 
 /// Records a checkout that the next snapshot in the workspace will carry

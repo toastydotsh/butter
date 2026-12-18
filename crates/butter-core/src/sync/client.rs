@@ -223,6 +223,8 @@ struct Bookmarks {
     #[serde(default)]
     default: Option<String>,
     #[serde(default)]
+    default_tree: Option<String>,
+    #[serde(default)]
     releases: Option<String>,
     #[serde(default)]
     reviews: Option<String>,
@@ -234,6 +236,9 @@ pub struct HostBookmarks {
     pub bookmarks: BTreeMap<String, ObjectId>,
     /// The bookmark a clone checks out, if the host names one.
     pub default: Option<String>,
+    /// The tree the host says that bookmark's commit has, which isn't
+    /// known to be so until the commit is here.
+    pub default_tree: Option<ObjectId>,
     /// A value that changes whenever the host's releases do, if it sends
     /// one.
     pub releases: Option<String>,
@@ -334,6 +339,11 @@ fn host_bookmarks(response: Bookmarks) -> Result<HostBookmarks> {
     }
     Ok(HostBookmarks {
         bookmarks: parse_bookmarks(response.bookmarks)?,
+        // One that isn't a tree's ID is as good as none.
+        default_tree: response
+            .default_tree
+            .filter(|_| response.default.is_some())
+            .and_then(|tree| parse_commit_id(&tree).ok()),
         default: response.default,
         // One that isn't as the protocol describes is as good as none:
         // the client asks to find out.

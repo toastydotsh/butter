@@ -157,6 +157,22 @@ const STRIPES: usize = 8;
 /// Fetches from `remote`, signing in only if the host asks: public
 /// repositories need no sign-in, and others answer 401.
 fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetch::Fetched> {
+    fetch_signing_in_for(repo, remote, https, false)
+}
+
+/// As [`fetch_signing_in`], for a clone that will check out the host's
+/// default bookmark if `default` is set, which lets it start on the files
+/// while the pack arrives.
+fn fetch_signing_in_for(
+    repo: &mut Repo,
+    remote: &str,
+    https: &Https,
+    default: bool,
+) -> Result<fetch::Fetched> {
+    let fetch = |repo: &mut Repo, client: &Client| match default {
+        true => fetch::fetch_for_clone(repo, remote, client),
+        false => fetch::fetch_in_one(repo, remote, client),
+    };
     // A host that asked for a sign-in last time is signed in to first,
     // which saves asking without one. If that can't be done, such as with
     // no key at hand, the repository may be public by now.
@@ -181,14 +197,14 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
     if !hints.signs_in && hints.releases.is_none() {
         list_releases_meanwhile(&client, https);
     }
-    let fetched = match fetch::fetch_in_one(repo, remote, &client) {
+    let fetched = match fetch(repo, &client) {
         Err(butter_core::Error::Host { status: 401, .. }) => {
             client = connect(repo, remote, https, true)?;
             if hints.stripes != Some(false) {
                 client.set_stripes(STRIPES);
             }
             asked_to_sign_in = true;
-            fetch::fetch_in_one(repo, remote, &client)?
+            fetch(repo, &client)?
         }
         other => other?,
     };
@@ -323,7 +339,7 @@ fn clone_into(dir: &std::path::Path, base: &BaseUrl, bookmark: Option<&str>) -> 
     let mut repo = Repo::init(dir, butter_core::config::global_config_path().as_deref())?;
     remote::add(&repo, "origin", &base.url)?;
     let https = https_for(&repo, "origin")?;
-    let fetched = fetch_signing_in(&mut repo, "origin", &https)?;
+    let mut fetched = fetch_signing_in_for(&mut repo, "origin", &https, bookmark.is_none())?;
     let mut get_large = |repo: &Repo, commit: &butter_store::ObjectId| {
         let tree = repo.read_commit(commit)?.tree;
         let missing = butter_core::large::in_tree(repo, &tree, true)?;
@@ -341,6 +357,7 @@ fn clone_into(dir: &std::path::Path, base: &BaseUrl, bookmark: Option<&str>) -> 
         bookmark,
         fetched.default_bookmark.as_deref(),
         &mut get_large,
+        fetched.checked_out.take(),
     )?
     else {
         println!(

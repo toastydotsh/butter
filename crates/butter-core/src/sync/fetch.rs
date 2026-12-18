@@ -51,6 +51,42 @@ pub struct Fetched {
     /// What the host sent to say which releases it has, before any were
     /// fetched.
     pub releases_state: Option<String>,
+    /// The files a clone wrote while its pack arrived, if it did.
+    pub checked_out: Option<CheckedOutAhead>,
+}
+
+/// A tree whose files were written into the workspace while the fetch that
+/// brought it went on, and what to record of them once it's known to be
+/// the tree to check out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedOutAhead {
+    pub tree: ObjectId,
+    pub(crate) files: Files,
+}
+
+/// What to record of the files a checkout wrote, by path.
+type Files = BTreeMap<Vec<u8>, crate::working_copy::FileState>;
+
+#[cfg(test)]
+impl CheckedOutAhead {
+    /// One that claims `tree` was checked out, with no files.
+    pub(crate) fn for_test(tree: ObjectId) -> Self {
+        CheckedOutAhead {
+            tree,
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+/// A tree to check out as soon as it has arrived, on another thread, while
+/// the rest of the pack is read.
+struct Ahead<'a> {
+    tree: ObjectId,
+    store: &'a butter_store::Store,
+    root: std::path::PathBuf,
+    workspace_dir: std::path::PathBuf,
+    /// How the checkout went, once it has run.
+    done: std::sync::Mutex<Option<Result<Files>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,28 +112,48 @@ fn fetch_limits(budget: u64) -> pack::Limits {
 /// Fetches every bookmark of `remote`, recording them as its bookmarks.
 /// Local bookmarks and working copies never move.
 pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
-    fetch_how(repo, remote, client, false)
+    fetch_how(repo, remote, client, false, false)
 }
 
 /// As [`fetch`], in one request where the host serves the protocol's
 /// `sync`, which it's asked for unless it was found not to.
 pub fn fetch_in_one(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
-    fetch_how(repo, remote, client, true)
+    fetch_how(repo, remote, client, true, false)
 }
 
-fn fetch_how(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) -> Result<Fetched> {
+/// As [`fetch_in_one`], for a clone that will check out the host's default
+/// bookmark: where the host says which tree that is, its files are written
+/// into the empty workspace as soon as they've arrived, while the rest of
+/// the pack does. [`Fetched::checked_out`] then says so, and the caller
+/// records them or, if anything fails, removes them.
+pub fn fetch_for_clone(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
+    fetch_how(repo, remote, client, true, true)
+}
+
+fn fetch_how(
+    repo: &mut Repo,
+    remote: &str,
+    client: &Client,
+    in_one: bool,
+    ahead: bool,
+) -> Result<Fetched> {
+    // Whether a checkout ahead began, and so may have written files.
+    let wrote = std::sync::atomic::AtomicBool::new(false);
     // Whatever goes wrong, nothing staged from this fetch is kept.
     let attempt = |repo: &mut Repo| {
         repo.while_unlocked(|repo| {
-            fetch_staged(repo, remote, client, in_one)
+            fetch_staged(repo, remote, client, in_one, ahead, &wrote)
                 .inspect_err(|_| repo.store().discard_staged())
         })
     };
     match attempt(repo) {
         // Stripes that didn't make one pack, as when a host built them
-        // from different packs under one name, are asked for again whole.
+        // from different packs under one name, are asked for again whole,
+        // unless files were written from them already.
         Err(Error::Sync(message))
-            if client.striped() == Some(true) && message.contains("bad pack") =>
+            if client.striped() == Some(true)
+                && message.contains("bad pack")
+                && !wrote.load(std::sync::atomic::Ordering::Relaxed) =>
         {
             client.set_stripes(1);
             attempt(repo)
@@ -106,7 +162,14 @@ fn fetch_how(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) -> Re
     }
 }
 
-fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) -> Result<Fetched> {
+fn fetch_staged(
+    repo: &mut Repo,
+    remote: &str,
+    client: &Client,
+    in_one: bool,
+    ahead: bool,
+    wrote: &std::sync::atomic::AtomicBool,
+) -> Result<Fetched> {
     let gib = repo
         .config()
         .sync
@@ -172,6 +235,7 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) ->
         reviews_wanted(repo, &before)?
     };
 
+    let listed_default_tree = listed.default_tree;
     let mut fetched = Fetched {
         default_bookmark: listed.default,
         releases_state: listed.releases,
@@ -182,7 +246,45 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) ->
     if let Some(pack) = pack.take() {
         let _reading = crate::trace::span("fetch: receive pack");
         let reached: Vec<ObjectId> = bookmarks.values().copied().collect();
-        let received = receive(repo, ReadAhead::new(pack), &reached, budget)?;
+        // A clone starts writing the default bookmark's files once its
+        // tree is here, if the host said which tree that is.
+        let default_tree = fetched
+            .default_bookmark
+            .as_ref()
+            .filter(|name| ahead && bookmarks.contains_key(*name))
+            .and(listed_default_tree)
+            .filter(|_| crate::working_copy::is_empty(repo.workspace_dir()));
+        let ahead = default_tree.map(|tree| Ahead {
+            tree,
+            store: repo.store(),
+            root: repo.root().to_owned(),
+            workspace_dir: repo.workspace_dir().to_owned(),
+            done: std::sync::Mutex::new(None),
+        });
+        let received = receive_with(
+            repo,
+            ReadAhead::new(pack),
+            &reached,
+            budget,
+            ahead.as_ref(),
+            wrote,
+        )?;
+        let done = ahead.and_then(|ahead| {
+            let done = ahead
+                .done
+                .into_inner()
+                .unwrap_or_else(|err| err.into_inner());
+            done.map(|done| (ahead.tree, done))
+        });
+        match done {
+            Some((tree, Ok(files))) => {
+                fetched.checked_out = Some(CheckedOutAhead { tree, files });
+            }
+            // Found before anything was written: the usual checkout gets
+            // the large files first.
+            Some((_, Err(Error::LargeFileMissing(_)))) | None => {}
+            Some((_, Err(err))) => return Err(err),
+        }
         budget = budget.saturating_sub(received.bytes);
         fetched.objects += received.objects;
         fetched.reviews += received.reviews;
@@ -451,6 +553,20 @@ pub(crate) fn receive(
     wants: &[ObjectId],
     budget: u64,
 ) -> Result<Received> {
+    let wrote = std::sync::atomic::AtomicBool::new(false);
+    receive_with(repo, pack, wants, budget, None, &wrote)
+}
+
+/// As [`receive`], checking `ahead`'s tree out on another thread once it
+/// and everything in it has arrived, and setting `wrote` when that begins.
+fn receive_with(
+    repo: &Repo,
+    pack: impl Read + Send,
+    wants: &[ObjectId],
+    budget: u64,
+    ahead: Option<&Ahead>,
+    wrote: &std::sync::atomic::AtomicBool,
+) -> Result<Received> {
     // The pack's objects in the order they came, by number: each one's ID,
     // kind, and the earlier objects it refers to. Numbers, not IDs, keep
     // this small for a pack with millions of references.
@@ -485,90 +601,113 @@ pub(crate) fn receive(
         }
         _ => Ok(Vec::new()),
     };
-    let result = pack::read_with(pack, &fetch_limits(budget), refer, |entry, references| {
-        match entry {
-            Entry::Object { id, kind, body } => {
-                reference_count += references.len();
-                if reference_count > MAX_REFERENCES {
-                    return Err(PackError::TooLarge(
-                        "too many objects to check in one fetch".to_owned(),
+    let result = std::thread::scope(|scope| {
+        pack::read_with(pack, &fetch_limits(budget), refer, |entry, references| {
+            match entry {
+                Entry::Object { id, kind, body } => {
+                    reference_count += references.len();
+                    if reference_count > MAX_REFERENCES {
+                        return Err(PackError::TooLarge(
+                            "too many objects to check in one fetch".to_owned(),
+                        ));
+                    }
+                    let number = kinds.len() as u32;
+                    for (target, expected) in &references {
+                        let slot = recent_slot(target);
+                        let earlier = if recent[slot].0 == *target && recent[slot].1 < number {
+                            Some(recent[slot].1)
+                        } else {
+                            let found = numbers.get(target).copied();
+                            if let Some(found) = found {
+                                recent[slot] = (*target, found);
+                            }
+                            found
+                        };
+                        let ok = match earlier {
+                            Some(earlier) => {
+                                refs.push(earlier);
+                                kinds[earlier as usize] == *expected
+                            }
+                            None => {
+                                let found = *stored_kinds
+                                    .entry(*target)
+                                    .or_insert_with(|| store.kind(target).ok());
+                                // Already stored, so a removal could delete it
+                                // before the fetch's operation refers to it.
+                                store.note_reused(*expected, *target);
+                                found == Some(*expected)
+                            }
+                        };
+                        if !ok {
+                            return Err(PackError::Invalid(format!(
+                                "{} refers to {}, which isn't earlier in the pack or stored, or is the wrong kind",
+                                id.to_hex(),
+                                target.to_hex()
+                            )));
+                        }
+                    }
+                    if received.had(&id) {
+                        already_had.push(number);
+                    }
+                    bytes += body.len() as u64;
+                    numbers.insert(id, number);
+                    kinds.push(kind);
+                    refs_end.push(refs.len() as u32);
+                    received
+                        .add_hashed(id, kind, body)
+                        .map_err(|err| PackError::Invalid(err.to_string()))?;
+                    // Everything a tree holds came before it, so its files can
+                    // be written now, from what's made readable for that.
+                    if let Some(ahead) = ahead
+                        && kind == ObjectKind::Tree
+                        && id == ahead.tree
+                        && !wrote.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        received
+                            .make_readable()
+                            .map_err(|err| PackError::Invalid(err.to_string()))?;
+                        scope.spawn(move || {
+                            let _writing = crate::trace::span("clone: check out ahead");
+                            let done = crate::working_copy::check_out_ahead(
+                                ahead.store,
+                                &ahead.root,
+                                &ahead.workspace_dir,
+                                &ahead.tree,
+                            );
+                            *ahead.done.lock().unwrap_or_else(|err| err.into_inner()) = Some(done);
+                        });
+                    }
+                }
+                Entry::Review(file) => {
+                    review_entries += 1;
+                    if review_entries > MAX_REVIEW_ENTRIES {
+                        return Err(PackError::TooLarge("too many reviews".to_owned()));
+                    }
+                    bytes += file.len() as u64;
+                    // Copies of one review are checked once.
+                    if !seen_reviews.insert(blake3::hash(file.as_bytes())) {
+                        return Ok(());
+                    }
+                    // Only reviews by trusted reviewers are kept, counted by the
+                    // change they verifiably cover; the rest are dropped.
+                    if reviews.len() < MAX_REVIEWS
+                        && let Some(payload) = importer.check(&file)
+                    {
+                        let count = reviews_per_change.entry(payload.change).or_default();
+                        if *count < MAX_REVIEWS_PER_CHANGE {
+                            *count += 1;
+                            reviews.push((payload, file));
+                        }
+                    }
+                }
+                Entry::Timeline { .. } => {
+                    return Err(PackError::Invalid(
+                        "a fetch pack can't hold timeline segments".to_owned(),
                     ));
                 }
-                let number = kinds.len() as u32;
-                for (target, expected) in &references {
-                    let slot = recent_slot(target);
-                    let earlier = if recent[slot].0 == *target && recent[slot].1 < number {
-                        Some(recent[slot].1)
-                    } else {
-                        let found = numbers.get(target).copied();
-                        if let Some(found) = found {
-                            recent[slot] = (*target, found);
-                        }
-                        found
-                    };
-                    let ok = match earlier {
-                        Some(earlier) => {
-                            refs.push(earlier);
-                            kinds[earlier as usize] == *expected
-                        }
-                        None => {
-                            let found = *stored_kinds
-                                .entry(*target)
-                                .or_insert_with(|| store.kind(target).ok());
-                            // Already stored, so a removal could delete it
-                            // before the fetch's operation refers to it.
-                            store.note_reused(*expected, *target);
-                            found == Some(*expected)
-                        }
-                    };
-                    if !ok {
-                        return Err(PackError::Invalid(format!(
-                            "{} refers to {}, which isn't earlier in the pack or stored, or is the wrong kind",
-                            id.to_hex(),
-                            target.to_hex()
-                        )));
-                    }
-                }
-                if received.had(&id) {
-                    already_had.push(number);
-                }
-                bytes += body.len() as u64;
-                numbers.insert(id, number);
-                kinds.push(kind);
-                refs_end.push(refs.len() as u32);
-                received
-                    .add_hashed(id, kind, body)
-                    .map_err(|err| PackError::Invalid(err.to_string()))?;
             }
-            Entry::Review(file) => {
-                review_entries += 1;
-                if review_entries > MAX_REVIEW_ENTRIES {
-                    return Err(PackError::TooLarge("too many reviews".to_owned()));
-                }
-                bytes += file.len() as u64;
-                // Copies of one review are checked once.
-                if !seen_reviews.insert(blake3::hash(file.as_bytes())) {
-                    return Ok(());
-                }
-                // Only reviews by trusted reviewers are kept, counted by the
-                // change they verifiably cover; the rest are dropped.
-                if reviews.len() < MAX_REVIEWS
-                    && let Some(payload) = importer.check(&file)
-                {
-                    let count = reviews_per_change.entry(payload.change).or_default();
-                    if *count < MAX_REVIEWS_PER_CHANGE {
-                        *count += 1;
-                        reviews.push((payload, file));
-                    }
-                }
-            }
-            Entry::Timeline { .. } => {
-                return Err(PackError::Invalid(
-                    "a fetch pack can't hold timeline segments".to_owned(),
-                ));
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     });
     result.map_err(|err| Error::Sync(format!("the host sent a bad pack: {err}")))?;
 

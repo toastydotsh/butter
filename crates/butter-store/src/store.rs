@@ -245,9 +245,17 @@ impl Received<'_> {
     /// Finishes receiving: everything added becomes readable, staged for
     /// the next flush.
     pub fn seal(mut self) -> Result<()> {
+        self.make_readable()
+    }
+
+    /// Makes everything added so far readable, staged for the next flush,
+    /// and goes on receiving: what's added after goes into another pack.
+    /// For reading what has arrived while the rest still does.
+    pub fn make_readable(&mut self) -> Result<()> {
         for (id, kind, body) in self.pending.drain(..) {
             self.store.stage(id, kind, &body)?;
         }
+        self.pending_bytes = 0;
         if let Some(writer) = self.writer.take() {
             if writer.is_empty() {
                 writer.discard();

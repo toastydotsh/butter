@@ -366,6 +366,13 @@ bookmark that isn't there and fails, asking for one with `-b`, as it does
 when `default` is absent. A client rejects a `default` that isn't a valid
 name.
 
+`default_tree` is optional: the ID of the tree of the commit `default`
+names, 64 lowercase hex digits. A clone gets that commit last, after
+everything it is built on, and with this it can start writing the tree's
+files as soon as it has them, while the rest arrives. A client that does
+MUST check, once it has the commit, that this is its tree, and otherwise
+keep none of what it wrote.
+
 `releases` is optional, from a host with the `releases` feature: 1 to 64
 printable ASCII bytes, without spaces, that change whenever the host's
 releases do, including when one gains a signature. It means nothing else. A

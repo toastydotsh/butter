@@ -249,16 +249,30 @@ fn a_clone_checks_out_the_hosts_default_bookmark() {
     assert_eq!(fetched.default_bookmark.as_deref(), Some("main"));
 
     // Choosing a bookmark the host doesn't have, or none, changes nothing.
-    let error = super::clone::finish(&mut repo, "origin", Some("gone"), None, &mut |_, _| Ok(()))
-        .unwrap_err();
+    let error = super::clone::finish(
+        &mut repo,
+        "origin",
+        Some("gone"),
+        None,
+        &mut |_, _| Ok(()),
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("no bookmark named"), "{error}");
-    let error =
-        super::clone::finish(&mut repo, "origin", None, None, &mut |_, _| Ok(())).unwrap_err();
+    let error = super::clone::finish(&mut repo, "origin", None, None, &mut |_, _| Ok(()), None)
+        .unwrap_err();
     assert!(error.to_string().contains("-b NAME"), "{error}");
 
-    let cloned = super::clone::finish(&mut repo, "origin", None, Some("main"), &mut |_, _| Ok(()))
-        .unwrap()
-        .unwrap();
+    let cloned = super::clone::finish(
+        &mut repo,
+        "origin",
+        None,
+        Some("main"),
+        &mut |_, _| Ok(()),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(cloned.commit, main);
     assert_eq!(repo.view().bookmarks.get("main"), Some(&main));
     let working = repo
@@ -299,9 +313,16 @@ fn a_large_fetch_is_stored_as_one_pack_and_checks_out() {
     assert!(loose < 50, "{loose} objects got their own files");
     assert!(crate::verify::verify(&repo).unwrap().problems.is_empty());
 
-    super::clone::finish(&mut repo, "origin", None, Some("main"), &mut |_, _| Ok(()))
-        .unwrap()
-        .unwrap();
+    super::clone::finish(
+        &mut repo,
+        "origin",
+        None,
+        Some("main"),
+        &mut |_, _| Ok(()),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("file-007.txt")).unwrap(),
         "contents of file 7\n".repeat(8)
@@ -631,6 +652,79 @@ fn each_stripe_signs_in_with_a_kept_challenge_of_its_own() {
 }
 
 #[test]
+fn a_clone_writes_the_default_bookmarks_files_while_its_pack_arrives() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let tree = source.read_commit(&main).unwrap().tree;
+    let listed = |tree: &ObjectId| {
+        let mut listed = bookmarks_json(&main);
+        listed["default"] = json!("main");
+        listed["default_tree"] = json!(tree.to_hex());
+        listed
+    };
+    let answer = |tree: &ObjectId| {
+        Script::default().raw(
+            200,
+            "application/x-butter-sync",
+            sync_answer(listed(tree), pack_of(&source, &main)),
+            false,
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let script = answer(&tree);
+    let mut fetched =
+        fetch::fetch_for_clone(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    // The files are there before anything says they're the checkout.
+    assert_eq!(
+        fetched.checked_out.as_ref().map(|ahead| ahead.tree),
+        Some(tree)
+    );
+    assert_eq!(std::fs::read(dir.path().join("README")).unwrap(), b"hello");
+    super::clone::finish(
+        &mut repo,
+        "origin",
+        None,
+        fetched.default_bookmark.as_deref(),
+        &mut |_, _| panic!("the files were written already"),
+        fetched.checked_out.take(),
+    )
+    .unwrap()
+    .unwrap();
+    // They are the working copy's, unchanged: a snapshot finds no edits.
+    let before = repo.working_copy_commit_id().unwrap();
+    snapshot(&mut repo).unwrap();
+    assert_eq!(repo.working_copy_commit_id().unwrap(), before);
+    let working_copy = repo.read_commit(&before).unwrap();
+    assert_eq!(working_copy.parents, vec![main]);
+    assert_eq!(working_copy.tree, tree);
+
+    // A host that names another tree than the commit's gets nothing kept.
+    let other_dir = tempfile::tempdir().unwrap();
+    let (other, other_main) = repo_with_main(other_dir.path(), "OTHER", "x");
+    let other_tree = other.read_commit(&other_main).unwrap().tree;
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let script = answer(&other_tree);
+    let fetched =
+        fetch::fetch_for_clone(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    // Its tree never arrived, so nothing was written.
+    assert!(fetched.checked_out.is_none());
+    assert!(!dir.path().join("OTHER").exists());
+    let stale = fetch::CheckedOutAhead::for_test(other_tree);
+    let error = super::clone::finish(
+        &mut repo,
+        "origin",
+        None,
+        Some("main"),
+        &mut |_, _| Ok(()),
+        Some(stale),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("another tree"), "{error}");
+}
+
+#[test]
 fn a_host_without_sync_is_asked_for_it_once() {
     let source_dir = tempfile::tempdir().unwrap();
     let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
@@ -805,12 +899,20 @@ fn cloning_a_repository_with_no_bookmarks_keeps_it() {
     let client = Client::new(&script, base());
     fetch::fetch(&mut repo, "origin", &client).unwrap();
     assert_eq!(
-        super::clone::finish(&mut repo, "origin", None, None, &mut |_, _| Ok(())).unwrap(),
+        super::clone::finish(&mut repo, "origin", None, None, &mut |_, _| Ok(()), None).unwrap(),
         None
     );
     // Even one whose host names a default it doesn't have yet.
     assert_eq!(
-        super::clone::finish(&mut repo, "origin", None, Some("main"), &mut |_, _| Ok(())).unwrap(),
+        super::clone::finish(
+            &mut repo,
+            "origin",
+            None,
+            Some("main"),
+            &mut |_, _| Ok(()),
+            None
+        )
+        .unwrap(),
         None
     );
 }
@@ -1062,6 +1164,7 @@ fn a_clone_downloads_the_large_files_it_checks_out() {
         None,
         fetched.default_bookmark.as_deref(),
         &mut download,
+        None,
     )
     .unwrap()
     .unwrap();
