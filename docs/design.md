@@ -670,8 +670,12 @@ the protocol to never carry views, so another machine's workspace paths
 can't arrive. A view's heads can still include commits with visible
 descendants, which nothing depends on, since sync uses bookmarks.
 
-- On macOS, checkout detects names that differ only in case, but not names
-  that differ only in Unicode normalization.
+- On macOS, checkout refuses a tree with names that differ only in case,
+  files or directories, so a tree with `src/A/x` and `src/a/y` can't be
+  checked out there. It folds case with Unicode lowercasing, which misses
+  pairs the filesystem's folding matches, such as `ß` and `SS` or a final
+  `ς`, and it doesn't detect names that differ only in Unicode
+  normalization.
 - Butter relies on file locks, which network filesystems such as NFS don't
   provide reliably. Repositories and workspaces must be on local disks.
 - Undo and redo read back through the operation log only as far as their
