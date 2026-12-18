@@ -54,6 +54,7 @@ Every command first records the files on disk in the working-copy commit,
 | `butter shell init SHELL` | Print shell integration for bash, zsh, fish, or nu |
 | `butter release create NAME [-r REV] -m MSG [--sign]` | Name a commit as a release, which never moves, optionally signed |
 | `butter release list` / `show NAME` / `delete NAME` | List, show, or delete releases here |
+| `butter large list [-r REV]` / `fetch [-r REV]` | List a commit's large files, or download the ones that aren't here |
 | `butter verify` | Check that every object is intact and nothing is missing |
 | `butter gc [--keep N]` | Forget all but the last N operations (at most 1,024), and delete what nothing refers to |
 | `butter timeline [-r REV] [--json]` | Show the prompts, tool calls, replies, and edits behind a change |

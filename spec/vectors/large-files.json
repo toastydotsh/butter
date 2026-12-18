@@ -1,0 +1,22 @@
+{
+  "contents": [
+    {
+      "body": "23212f62696e2f73680a6563686f2061206c617267652065786563757461626c650a",
+      "id": "521d60d2eeb9820f25963900aa80cf4c13ed7fe9dcd9b612ec0e0e9f912e469f",
+      "kind": 6,
+      "name": "tool"
+    },
+    {
+      "body": "61206c617267652066696c65277320636f6e74656e74730a",
+      "id": "0b579aba34eff8cf0ea40ec3104af780225748e5e1fcc4755da882b8b07837b0",
+      "kind": 5,
+      "name": "video.bin"
+    }
+  ],
+  "description": "A tree with a large file (kind 5) and a large executable (kind 6). Each entry's ID is the blob ID its contents would have, though the contents are never in a pack: they're uploaded and downloaded apart. A host checks uploaded contents by hashing them the same way.",
+  "tree": {
+    "body": "01020604746f6f6c521d60d2eeb9820f25963900aa80cf4c13ed7fe9dcd9b612ec0e0e9f912e469f0509766964656f2e62696e0b579aba34eff8cf0ea40ec3104af780225748e5e1fcc4755da882b8b07837b0",
+    "id": "23648859a15806f2a28b2c138cd8710fd13df7b6578088c1e1a620ce5fa73d8e",
+    "kind": "tree"
+  }
+}

@@ -394,7 +394,9 @@ A receiver MUST check all of the following, and reject the whole pack (with
   `max_object_bytes`, whatever its kind;
 - every object a tree or commit refers to appears earlier in the pack or is
   already published, with the right kind: a tree entry of kind 4 refers to a
-  tree, of kinds 1, 2, and 3 to a blob; a commit's tree to a tree, and its
+  tree, of kinds 1, 2, and 3 to a blob, and of kinds 5 and 6, large files,
+  to nothing in a pack, as the large files section describes; a commit's
+  tree to a tree, and its
   parents to commits or the all-zero root ID. A reference to an object later
   in the pack is `bad_pack`; one to an object that's neither in the pack nor
   published is `missing_objects`, with `missing` listing it;
@@ -732,6 +734,48 @@ The host MUST, in order:
 The record of a kept release never changes; only one without a trusted
 signature can gain one. Deleting a release is the host's administrators' decision,
 outside this protocol.
+
+## Large files
+
+Optional: only for hosts that list `large-files` in `info`'s `features`. A
+host without it rejects a push whose trees have large files, kinds 5 and 6,
+with 400 `bad_pack`; the butter client doesn't send one.
+
+A large file's contents are never in a pack. They're uploaded before the
+push that refers to them, and downloaded when a client checks one out, so
+a clone downloads only the large files it needs. A large file is published
+when a published tree has an entry for it. An entry's ID is the blob ID of
+the contents: BLAKE3 of `blob`, a zero byte, and the contents.
+
+`POST /butter/v1/large/check`, with a session, asks which of up to 1,000
+large files the host lacks for this repository:
+
+```json
+{"ids": ["8c1f..."]}
+```
+
+The response is `200` with `{"missing": ["8c1f..."]}`, listing every asked
+ID that's neither published in this repository nor uploaded to it. A host
+MUST NOT reveal through this that it stores a large file for another
+repository.
+
+`PUT /butter/v1/large/<id>`, with a session, and the contents as the body
+with `Content-Type: application/octet-stream`, uploads one. The host checks
+that the user may push (403 `forbidden`), and that the contents hash to the
+ID (400 `bad_request`). A host MAY refuse contents larger than it allows
+with 413 `too_large`. It answers `200` with `{}`, also for a large file it
+has already. An uploaded large file isn't published until a push publishes
+a tree with it, and a host MAY delete one no push refers to after a day.
+
+A push checks large files like objects: every large file reachable from a
+`new` must be published, or uploaded to this repository, or the push fails
+with 409 `missing_objects`, listing it.
+
+`GET /butter/v1/large/<id>`, with a session unless the repository is
+public, answers `200` with the contents as `application/octet-stream`, or
+404 `not_found` for a large file that isn't published in this repository.
+A client checks the contents against the ID, and applies its own size
+limit.
 
 ## Limits a client applies
 

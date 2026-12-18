@@ -48,10 +48,17 @@ A **tree** body:
 version: u8 = 1
 count: varint
 count times:
-  kind: u8      1 file, 2 executable file, 3 symlink, 4 tree
+  kind: u8      1 file, 2 executable file, 3 symlink, 4 tree,
+                5 large file, 6 large executable file
   name: bytes
   id: 32 bytes
 ```
+
+A large file's contents aren't a blob in the store: they're kept apart,
+uncompressed, and never in a pack. Its entry's ID is the blob ID its
+contents would have, so contents are checked by hashing them as a blob's
+body. `spec/vectors/large-files.json` has an example. A large file
+converts to a Git LFS pointer.
 
 A path through a commit's trees, from its root tree to a file, has at most
 128 components; readers reject history with a deeper path.

@@ -98,6 +98,23 @@ made since to a release here that was unsigned, and says when the host's
 copy is signed and the one here isn't. Garbage collection keeps every
 release's commit.
 
+### Large files
+
+Large files are kept outside the object store, so the history stays small
+and a clone downloads only the large files it checks out. Files of 8 MiB or
+more are large files, as are paths matching `patterns`, in `.gitignore`'s
+syntax, under `[large_files]`, which the project's `.butter.toml` can set;
+`threshold_mib = 0` turns off the size rule. A tree's entry for one has
+its own kind, and the blob ID its contents would have, and the contents
+are in the store's `large/` directory. A push uploads the ones the host
+lacks before it sends anything else, and `butter clone` downloads the ones
+it checks out. A checkout that needs one that isn't here stops before
+changing anything, and `butter large fetch [-r REV]` downloads them;
+`butter large list` says which are here. `butter diff` says a large file
+changed without comparing it, and `butter verify` checks the large files
+that are here, but not having one isn't damage. Garbage collection keeps
+the ones the kept history refers to.
+
 ### Ignored files
 
 Butter reads `.gitignore` and `.butterignore` files, which use the same
@@ -728,6 +745,9 @@ descendants, which nothing depends on, since sync uses bookmarks.
   one a reviewer deleted and signed again leaves two valid records. Locally,
   anything that can write `.butter` can delete a release and make another
   of that name; only a host keeps releases from changing.
+- Large files aren't scanned for secrets, and `butter remove-file` can't
+  remove one. A large file is downloaded whole before it's checked against
+  its ID, within `[sync] max_fetch_gib`.
 - `butter remove-file` deletes a file's contents but not its name, which
   stays in the timeline's trees. Contents a pushed or otherwise visible
   commit holds can't be removed, here or on a host; that needs rewriting
