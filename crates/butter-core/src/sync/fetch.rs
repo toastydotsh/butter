@@ -19,8 +19,8 @@ const MAX_FETCH_OBJECTS: u64 = 10_000_000;
 
 /// The most commit IDs sent as `wants` or `haves`, and change IDs as
 /// `reviews_for`, in one request.
-const MAX_WANTS: usize = 1000;
-const MAX_HAVES: usize = 256;
+pub(crate) const MAX_WANTS: usize = 1000;
+pub(crate) const MAX_HAVES: usize = 256;
 const MAX_REVIEWS_FOR: usize = 10_000;
 
 /// The most reviews kept for one change, and in all, from a fetch.
@@ -29,7 +29,7 @@ const MAX_REVIEWS: usize = 10_000;
 
 /// The most decompressed bytes one fetch may bring, in all, unless
 /// `[sync] max_fetch_gib` says otherwise.
-const DEFAULT_MAX_FETCH_GIB: u64 = 8;
+pub(crate) const DEFAULT_MAX_FETCH_GIB: u64 = 8;
 
 /// The most review entries read from one fetch, valid or not.
 const MAX_REVIEW_ENTRIES: usize = 100_000;

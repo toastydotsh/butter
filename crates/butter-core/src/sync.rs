@@ -6,6 +6,7 @@ pub mod clone;
 pub mod fetch;
 pub mod push;
 pub mod redact;
+pub mod releases;
 pub mod remote;
 pub mod transport;
 

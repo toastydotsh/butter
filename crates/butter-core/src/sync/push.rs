@@ -1034,7 +1034,7 @@ fn remove_stale_packs(repo: &Repo) {
 }
 
 /// Every commit reachable from `starts`, including them.
-fn ancestors<'a>(
+pub(crate) fn ancestors<'a>(
     repo: &Repo,
     starts: impl Iterator<Item = &'a ObjectId>,
 ) -> Result<HashSet<ObjectId>> {

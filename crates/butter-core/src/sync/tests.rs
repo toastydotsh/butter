@@ -252,6 +252,104 @@ fn cloning_a_repository_with_no_bookmarks_keeps_it() {
     );
 }
 
+fn info_with(features: &[&str]) -> Value {
+    let mut answer = info();
+    answer["features"] = json!(features);
+    answer
+}
+
+#[test]
+fn fetching_releases_records_them_with_their_commits() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let statement = crate::release::statement(&source, "v1.0", main, "First").unwrap();
+    let file = crate::release::create(&source, &statement, None)
+        .unwrap()
+        .file;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let script = Script::default()
+        .json(200, info_with(&["releases"]))
+        .json(200, json!({"releases": [file, "not a record"]}))
+        .pack(pack_of(&source, &main));
+    let client = Client::new(&script, base());
+    let fetched = super::releases::fetch(&mut repo, "origin", &client)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.added, ["v1.0"]);
+    assert_eq!(fetched.invalid, 1);
+    assert_eq!(resolve(&repo, "v1.0").unwrap(), main);
+
+    // A different release under the same name is left alone here.
+    let other = crate::release::statement(&source, "v1.1", main, "Other").unwrap();
+    let mut changed = crate::release::file(&other, None);
+    changed = changed.replace("name v1.1", "name v1.0");
+    let script = Script::default()
+        .json(200, info_with(&["releases"]))
+        .json(200, json!({"releases": [changed]}));
+    let client = Client::new(&script, base());
+    let fetched = super::releases::fetch(&mut repo, "origin", &client)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.differing, ["v1.0"]);
+    assert_eq!(
+        crate::release::get(&repo, "v1.0")
+            .unwrap()
+            .unwrap()
+            .release
+            .message,
+        "First"
+    );
+
+    // A host without releases is left out.
+    let script = Script::default().json(200, info());
+    let client = Client::new(&script, base());
+    assert_eq!(
+        super::releases::fetch(&mut repo, "origin", &client).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn pushing_a_release_needs_its_commit_on_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "README", "hello");
+    let statement = crate::release::statement(&repo, "v1.0", main, "First").unwrap();
+    let file = crate::release::create(&repo, &statement, None)
+        .unwrap()
+        .file;
+    let names = ["v1.0".to_owned()];
+
+    let script = Script::default().json(200, info());
+    let client = Client::new(&script, base());
+    let error = super::releases::push(&repo, "origin", &client, &names).unwrap_err();
+    assert!(
+        error.to_string().contains("doesn't support releases"),
+        "{error}"
+    );
+
+    let script = Script::default().json(200, info_with(&["releases"]));
+    let client = Client::new(&script, base());
+    let error = super::releases::push(&repo, "origin", &client, &names).unwrap_err();
+    assert!(error.to_string().contains("push a bookmark"), "{error}");
+
+    // Once main is on the host, the release goes.
+    let script = Script::default().json(200, info()).echo_push();
+    let client = Client::new(&script, base());
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    let script = Script::default()
+        .json(200, info_with(&["releases"]))
+        .json(200, json!({}));
+    let client = Client::new(&script, base());
+    super::releases::push(&repo, "origin", &client, &names).unwrap();
+    let requests = script.requests.borrow();
+    let sent = requests.last().unwrap();
+    assert!(sent.url.ends_with("/butter/v1/releases"), "{}", sent.url);
+    let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(body, json!({"releases": [file]}));
+}
+
 #[test]
 fn info_lists_features_and_bad_ones_or_a_bad_default_are_refused() {
     let mut answer = info();

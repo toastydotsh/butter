@@ -506,6 +506,31 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
+    /// Every release record the host has, as files: a record and its
+    /// signature, if it has one. Only for hosts that list the `releases`
+    /// feature.
+    pub fn releases(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Releases {
+            releases: Vec<String>,
+        }
+        let listed: Releases = self.json("GET", "/butter/v1/releases", None)?;
+        if listed.releases.len() > crate::release::MAX_RELEASES {
+            return Err(Error::Sync("the host lists too many releases".to_owned()));
+        }
+        Ok(listed.releases)
+    }
+
+    /// Sends release records, as files, for the host to keep.
+    pub fn push_releases(&self, files: &[String]) -> Result<()> {
+        let _: Value = self.json(
+            "POST",
+            "/butter/v1/releases",
+            Some(json!({ "releases": files })),
+        )?;
+        Ok(())
+    }
+
     /// Fetches a pack holding `wants`, for the caller to check and store.
     pub fn fetch(
         &self,
