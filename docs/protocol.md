@@ -140,10 +140,22 @@ every path.
 }
 ```
 
-All fields are required. A client MUST stop if `protocol` isn't `1`. The
+These fields are required. A client MUST stop if `protocol` isn't `1`. The
 limits are what the host accepts in a push; a client MUST NOT send more.
 The values above are the least a host SHOULD accept. A host answers the same
 for every repository path, existing or not.
+
+One more field is optional:
+
+```json
+{"features": ["releases", "large-files"]}
+```
+
+`features` lists the optional parts of this protocol the host supports,
+each 1 to 64 bytes of `a`-`z`, `0`-`9`, and `-`, at most 64 of them. A
+client uses a feature's endpoints only if it's listed, ignores names it
+doesn't know, and rejects a list that breaks these rules, so features can
+be added without a new protocol version.
 
 A client applies its own limits to what it receives, whatever `info` says,
 since a hostile host chooses those values.
@@ -277,8 +289,13 @@ a new session at most once a minute.
 `GET /butter/v1/bookmarks` returns every bookmark:
 
 ```json
-{"bookmarks": {"main": "3f2a...", "feature/parser": "9b01..."}}
+{"bookmarks": {"main": "3f2a...", "feature/parser": "9b01..."}, "default": "main"}
 ```
+
+`default` is optional: the bookmark `butter clone` checks out, a valid
+bookmark name, which may name a bookmark the repository doesn't have; a
+client then says so, and without it asks which to check out. A client
+rejects a `default` that isn't a valid name.
 
 A bookmark name is 1 to 255 bytes from `A`-`Z`, `a`-`z`, `0`-`9`, `.`, `_`,
 `-`, and `/`. It's split into components at `/`, and:

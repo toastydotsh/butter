@@ -39,7 +39,7 @@ Every command first records the files on disk in the working-copy commit,
 | `butter status` | Show the working copy's changes and its parent |
 | `butter diff [-r REV] [--summary]` | Show the changes a commit makes |
 | `butter describe [REV] -m MESSAGE` | Set a commit's description |
-| `butter new [-m MESSAGE]` | Start a new commit on top of `@` |
+| `butter new [-m MESSAGE] [-r REV]` | Start a new commit on top of `@`, or of `REV`, checking out its files |
 | `butter log [-n N]` | Show the commit history |
 | `butter op log [-n N]` | Show the operation log |
 | `butter undo` | Undo the latest operation in this workspace; repeat to go further back |
@@ -125,6 +125,7 @@ working copy, and `main` works anywhere a revision does.
 butter syncs with hosts that implement [docs/protocol.md](docs/protocol.md):
 
 ```sh
+butter clone https://toasty.sh/essam/project   # a new copy, on the host's default bookmark
 butter remote add origin https://toasty.sh/essam/project
 butter fetch            # records the host's bookmarks as main@origin
 butter push -b main     # sends main, its reviews, and redacted timelines
