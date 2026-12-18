@@ -273,6 +273,25 @@ pub fn parse_commit_id(text: &str) -> Result<ObjectId> {
     }
 }
 
+/// Checks a host's bookmarks answer.
+fn host_bookmarks(response: Bookmarks) -> Result<HostBookmarks> {
+    if let Some(name) = &response.default
+        && !butter_store::object::is_valid_bookmark_name(name)
+    {
+        return Err(Error::Sync(
+            "the host's default bookmark isn't a valid bookmark name".to_owned(),
+        ));
+    }
+    Ok(HostBookmarks {
+        bookmarks: parse_bookmarks(response.bookmarks)?,
+        default: response.default,
+        // One that isn't as the protocol describes is as good as none:
+        // the client asks to find out.
+        releases: response.releases.filter(|value| is_state_value(value)),
+        reviews: response.reviews.filter(|value| is_state_value(value)),
+    })
+}
+
 /// An OpenSSH public key line without its comment, as hosts take it, and
 /// the key's SHA-256 fingerprint.
 fn key_line(key: &str) -> Result<(String, String)> {
@@ -639,23 +658,59 @@ impl<'a> Client<'a> {
     /// Every bookmark on the host, and the one it names as the default.
     pub fn bookmarks_and_default(&self) -> Result<HostBookmarks> {
         let response: Bookmarks = self.json("GET", "/butter/v1/bookmarks", None)?;
-        if let Some(name) = &response.default
-            && !butter_store::object::is_valid_bookmark_name(name)
-        {
-            return Err(Error::Sync(
-                "the host's default bookmark isn't a valid bookmark name".to_owned(),
-            ));
-        }
-        Ok(HostBookmarks {
-            bookmarks: parse_bookmarks(response.bookmarks)?,
-            default: response.default,
-            // One that isn't as the protocol describes is as good as none:
-            // the client asks to find out.
-            releases: response.releases.filter(|value| is_state_value(value)),
-            reviews: response.reviews.filter(|value| is_state_value(value)),
-        })
+        host_bookmarks(response)
     }
 
+    /// What the host said about itself, if this client has asked.
+    pub fn known_info(&self) -> Option<HostInfo> {
+        self.info.borrow().clone()
+    }
+
+    /// Asks for the host's bookmarks and, in the same answer, a pack of
+    /// what they reach that `haves` don't, as the protocol's "Sync"
+    /// describes. `None` means the host doesn't serve it, or the
+    /// repository isn't there, which asking for the bookmarks tells apart.
+    pub fn sync(
+        &self,
+        haves: &[ObjectId],
+    ) -> Result<Option<(HostBookmarks, Box<dyn Read + Send>)>> {
+        let body = json!({
+            "haves": haves.iter().map(ObjectId::to_hex).collect::<Vec<_>>(),
+        });
+        let body = body.to_string().into_bytes();
+        let sent = self.send("POST", "/butter/v1/sync", "application/json", &|| {
+            Ok(Body::Bytes(body.clone()))
+        });
+        let mut response = match sent {
+            Err(Error::Host { status: 404, .. }) => return Ok(None),
+            other => other?,
+        };
+        if response.content_type != "application/x-butter-sync" {
+            return Err(Error::Sync(format!(
+                "the host answered a sync with {:?}",
+                response.content_type
+            )));
+        }
+        let truncated = |err: std::io::Error| {
+            Error::Sync(format!("the host's answer to a sync was cut short: {err}"))
+        };
+        let mut length = [0u8; 4];
+        response.body.read_exact(&mut length).map_err(truncated)?;
+        let length = u64::from(u32::from_be_bytes(length));
+        if length > MAX_JSON_BYTES {
+            return Err(Error::Sync(
+                "the host's bookmarks are larger than butter reads".to_owned(),
+            ));
+        }
+        let mut listed = vec![0u8; length as usize];
+        response.body.read_exact(&mut listed).map_err(truncated)?;
+        let listed: Bookmarks = serde_json::from_slice(&listed).map_err(|err| {
+            Error::Sync(format!(
+                "the host's bookmarks in a sync aren't valid: {err}"
+            ))
+        })?;
+        Ok(Some((host_bookmarks(listed)?, response.body)))
+    }
     /// Signs in with `key`, an OpenSSH public key line. `sign` makes an SSH
     /// signature over a statement in the `butter-host-auth` namespace.
     pub fn sign_in(&mut self, key: &str, sign: &dyn Fn(&str) -> Result<String>) -> Result<()> {

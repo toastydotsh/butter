@@ -88,6 +88,8 @@ struct SyncState {
     /// stops being good, in seconds since the Unix epoch. Not a secret:
     /// it's worth nothing without a signature by the key.
     challenge: Option<(String, u64)>,
+    /// Whether the host serves the protocol's `sync`, once it's known.
+    sync: Option<bool>,
 }
 
 /// What a remote's last fetch learned that saves the next one a request.
@@ -104,6 +106,8 @@ pub struct Hints {
     /// A challenge the host gave to sign in with next time, and when it
     /// stops being good, in seconds since the Unix epoch.
     pub challenge: Option<(String, u64)>,
+    /// Whether the host serves the protocol's `sync`, once it's known.
+    pub sync: Option<bool>,
 }
 
 impl Hints {
@@ -146,6 +150,7 @@ pub fn hints(repo: &Repo, remote: &str) -> Hints {
             releases: state.releases,
             reviews: state.reviews,
             challenge: state.challenge,
+            sync: state.sync,
         },
         Err(_) => Hints::default(),
     }
@@ -164,6 +169,7 @@ pub fn remember(repo: &Repo, remote: &str, hints: &Hints) -> Result<()> {
         state.releases = hints.releases.clone();
         state.reviews = hints.reviews.clone();
         state.challenge = hints.challenge.clone();
+        state.sync = hints.sync;
     })
 }
 

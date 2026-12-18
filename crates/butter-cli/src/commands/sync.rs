@@ -168,11 +168,11 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
         Some(client) => client,
         None => connect(repo, remote, https, false)?,
     };
-    let fetched = match fetch::fetch(repo, remote, &client) {
+    let fetched = match fetch::fetch_in_one(repo, remote, &client) {
         Err(butter_core::Error::Host { status: 401, .. }) => {
             client = connect(repo, remote, https, true)?;
             asked_to_sign_in = true;
-            fetch::fetch(repo, remote, &client)?
+            fetch::fetch_in_one(repo, remote, &client)?
         }
         other => other?,
     };
@@ -394,6 +394,14 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     // Whether or not the push worked, the kept challenge is spent.
     hints.note_sign_in(&client);
     hints.signs_in = true;
+    // A host found not to serve `sync` may have started to.
+    if client
+        .known_info()
+        .is_some_and(|info| info.supports("sync"))
+        && hints.sync == Some(false)
+    {
+        hints.sync = None;
+    }
     let _ = push::remember(&repo, &args.remote, &hints);
     pushed?;
     if !args.releases.is_empty() {

@@ -76,43 +76,35 @@ fn fetch_limits(budget: u64) -> pack::Limits {
 /// Fetches every bookmark of `remote`, recording them as its bookmarks.
 /// Local bookmarks and working copies never move.
 pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
+    fetch_how(repo, remote, client, false)
+}
+
+/// As [`fetch`], in one request where the host serves the protocol's
+/// `sync`, which it's asked for unless it was found not to.
+pub fn fetch_in_one(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
+    fetch_how(repo, remote, client, true)
+}
+
+fn fetch_how(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) -> Result<Fetched> {
     // Whatever goes wrong, nothing staged from this fetch is kept.
     repo.while_unlocked(|repo| {
-        fetch_staged(repo, remote, client).inspect_err(|_| repo.store().discard_staged())
+        fetch_staged(repo, remote, client, in_one).inspect_err(|_| repo.store().discard_staged())
     })
 }
 
-fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
+fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) -> Result<Fetched> {
     let gib = repo
         .config()
         .sync
         .max_fetch_gib
         .unwrap_or(DEFAULT_MAX_FETCH_GIB);
     let mut budget = gib.saturating_mul(1 << 30);
-    // Other people's split pushes in progress aren't anyone's work yet.
-    let listing = crate::trace::span("fetch: list bookmarks");
-    let listed = client.bookmarks_and_default()?;
-    drop(listing);
-    let bookmarks: BTreeMap<String, ObjectId> = listed
-        .bookmarks
-        .into_iter()
-        .filter(|(name, _)| !name.starts_with(super::push::UPLOAD_PREFIX))
-        .collect();
-    let view = repo.view();
-    let before = view
+    let before = repo
+        .view()
         .remote_bookmarks
         .get(remote)
         .cloned()
         .unwrap_or_default();
-
-    let mut wants: Vec<ObjectId> = bookmarks
-        .values()
-        .copied()
-        .filter(|id| !repo.store().contains(id))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    wants.sort();
     // Only what this remote already has: other work stays private.
     let haves: Vec<ObjectId> = before
         .values()
@@ -122,10 +114,43 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         .into_iter()
         .take(MAX_HAVES)
         .collect();
+    let mut hints = super::push::hints(repo, remote);
+    let listing = crate::trace::span("fetch: list bookmarks");
+    // A host that serves `sync` sends what the bookmarks reach with them.
+    let synced = if in_one && hints.sync != Some(false) {
+        client.sync(&haves)?
+    } else {
+        None
+    };
+    let served = synced.is_some();
+    let (listed, mut pack) = match synced {
+        Some((listed, pack)) => (listed, Some(pack)),
+        None => (client.bookmarks_and_default()?, None),
+    };
+    drop(listing);
+    if in_one && hints.sync != Some(served) {
+        hints.sync = Some(served);
+        // Only saves the next fetch a request.
+        let _ = super::push::remember(repo, remote, &hints);
+    }
+    // Other people's split pushes in progress aren't anyone's work yet.
+    let bookmarks: BTreeMap<String, ObjectId> = listed
+        .bookmarks
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with(super::push::UPLOAD_PREFIX))
+        .collect();
+
+    let mut wants: Vec<ObjectId> = bookmarks
+        .values()
+        .copied()
+        .filter(|id| !repo.store().contains(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    wants.sort();
     // A host that says its reviews are as they were when this repository
     // last had them all isn't asked about every fetched change again.
     // Reviews of commits this fetch brings come with them either way.
-    let mut hints = super::push::hints(repo, remote);
     let reviews_state = listed.reviews.clone();
     let reviews_for = if reviews_state.is_some() && reviews_state == hints.reviews {
         Vec::new()
@@ -138,6 +163,17 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         releases_state: listed.releases,
         ..Fetched::default()
     };
+    // A sync's pack answers every want: what any bookmark reaches, some of
+    // which may be here already.
+    if let Some(pack) = pack.take() {
+        let _reading = crate::trace::span("fetch: receive pack");
+        let reached: Vec<ObjectId> = bookmarks.values().copied().collect();
+        let received = receive(repo, ReadAhead::new(pack), &reached, budget)?;
+        budget = budget.saturating_sub(received.bytes);
+        fetched.objects += received.objects;
+        fetched.reviews += received.reviews;
+        wants.clear();
+    }
     // An empty want list still asks for reviews made since the last fetch,
     // unless there's nothing to ask about either.
     let batches: Vec<&[ObjectId]> = if !wants.is_empty() {

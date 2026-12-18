@@ -380,6 +380,103 @@ fn reviews_are_asked_for_again_only_when_the_host_says_they_changed() {
     assert_eq!(script.requests.borrow().len(), 2);
 }
 
+/// A sync answer: the bookmarks, then a pack.
+fn sync_answer(bookmarks: Value, pack: Vec<u8>) -> Vec<u8> {
+    let listed = bookmarks.to_string().into_bytes();
+    let mut answer = (listed.len() as u32).to_be_bytes().to_vec();
+    answer.extend(listed);
+    answer.extend(pack);
+    answer
+}
+
+#[test]
+fn a_fetch_in_one_asks_once_where_the_host_serves_sync() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let empty = || PackWriter::new(Vec::new()).unwrap().finish().unwrap();
+    let listed = || {
+        let mut listed = bookmarks_json(&main);
+        listed["reviews"] = json!("0");
+        listed
+    };
+    let script = Script::default().raw(
+        200,
+        "application/x-butter-sync",
+        sync_answer(listed(), pack_of(&source, &main)),
+        false,
+    );
+    let fetched = fetch::fetch_in_one(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(fetched.moved.len(), 1);
+    assert_eq!(repo.view().remote_bookmarks["origin"]["main"], main);
+    assert!(repo.read_commit(&main).is_ok());
+    {
+        let requests = script.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].url.ends_with("/butter/v1/sync"));
+        let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(sent, json!({"haves": []}));
+    }
+    assert_eq!(push::hints(&repo, "origin").sync, Some(true));
+
+    // The next one says what it has, and gets a pack with nothing in it.
+    let script = Script::default().raw(
+        200,
+        "application/x-butter-sync",
+        sync_answer(listed(), empty()),
+        false,
+    );
+    let fetched = fetch::fetch_in_one(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert!(fetched.moved.is_empty());
+    let requests = script.requests.borrow();
+    assert_eq!(requests.len(), 1);
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(sent, json!({"haves": [main.to_hex()]}));
+}
+
+#[test]
+fn a_host_without_sync_is_asked_for_it_once() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let script = Script::default()
+        .json(404, host_failure("not_found"))
+        .json(200, bookmarks_json(&main))
+        .pack(pack_of(&source, &main));
+    fetch::fetch_in_one(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(script.requests.borrow().len(), 3);
+    assert_eq!(repo.view().remote_bookmarks["origin"]["main"], main);
+    assert_eq!(push::hints(&repo, "origin").sync, Some(false));
+
+    let script = Script::default()
+        .json(200, bookmarks_json(&main))
+        .pack(PackWriter::new(Vec::new()).unwrap().finish().unwrap());
+    fetch::fetch_in_one(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    let requests = script.requests.borrow();
+    assert!(requests[0].url.ends_with("/butter/v1/bookmarks"));
+}
+
+#[test]
+fn a_sync_that_sends_what_wasnt_asked_for_is_refused() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    // The bookmarks name nothing, and the pack holds a commit all the same.
+    let script = Script::default().raw(
+        200,
+        "application/x-butter-sync",
+        sync_answer(json!({"bookmarks": {}}), pack_of(&source, &main)),
+        false,
+    );
+    let error =
+        fetch::fetch_in_one(&mut repo, "origin", &Client::new(&script, base())).unwrap_err();
+    assert!(error.to_string().contains("weren't asked for"), "{error}");
+    assert!(repo.read_commit(&main).is_err());
+}
+
 const KEPT: &str = "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ";
 const NEXT: &str = "Zk1uQ3J5cHRvR3JhcGhpY2FsbHlSYW5kb21CeXRlczE";
 
@@ -484,6 +581,7 @@ fn hints_are_kept_for_a_remote_until_its_url_changes() {
         releases: Some("3-1797580000".to_owned()),
         reviews: Some("9-1797580001".to_owned()),
         challenge: Some((KEPT.to_owned(), 1_900_000_000)),
+        sync: Some(true),
     };
     push::remember(&repo, "origin", &hints).unwrap();
     assert_eq!(push::hints(&repo, "origin"), hints);

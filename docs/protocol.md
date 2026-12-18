@@ -148,7 +148,7 @@ for every repository path, existing or not.
 One more field is optional:
 
 ```json
-{"features": ["releases", "large-files"]}
+{"features": ["releases", "large-files", "sync"]}
 ```
 
 `features` lists the optional parts of this protocol the host supports,
@@ -549,6 +549,40 @@ limits to each entry and to the object count.
 The client checks the pack as above, with "published" meaning "already in
 the client's store", and checks that every object reachable from each want
 is then in its store, before recording anything.
+
+### Sync
+
+Optional, and for speed: a fetch that lists the bookmarks and then asks for
+what it lacks makes one round trip more than it needs. A host that serves
+this lists `sync` in `info`'s `features`.
+
+`POST /butter/v1/sync`, with a session unless the repository is public:
+
+```json
+{"haves": ["77c0...", "1e9d..."]}
+```
+
+`haves` is required and may be empty, and is what it is in a fetch. The
+response is `200` with `Content-Type: application/x-butter-sync`, holding:
+
+```text
+length: 4 bytes, big-endian    how many bytes the bookmarks take
+bookmarks                      the JSON object `GET bookmarks` answers with
+pack                           to the end of the body
+```
+
+The pack is the one a fetch would get whose `wants` are the commits of
+every bookmark listed that isn't a `butter-upload/` bookmark, with these
+`haves` and no `reviews_for`. It's there even when it holds nothing. A
+client checks the bookmarks as it checks `GET bookmarks`' answer and the
+pack as it checks a fetch's, with those commits as its wants. To ask for
+reviews of changes it already has, it still makes a fetch.
+
+Unlike other features, a client MAY try `sync` without having seen it
+listed, such as when it clones: a host without it answers 404 `not_found`,
+as it does for any path it doesn't serve, and the client then gets the
+bookmarks and fetches. A missing repository answers the same, which the
+bookmarks request then reports.
 
 ### What a client does with fetched bookmarks
 
