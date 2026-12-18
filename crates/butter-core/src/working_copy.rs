@@ -91,6 +91,13 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
         (Some(_), Some((_, full_scan))) => *full_scan,
         _ => now,
     };
+    // A changed project config may change which files are large files, so
+    // every file is looked at again.
+    let changed = changed.filter(|paths| {
+        !paths
+            .iter()
+            .any(|path| path.as_slice() == crate::config::PROJECT_CONFIG_FILE.as_bytes())
+    });
     let index = match changed.and_then(scan::Scope::new) {
         Some(scope) => watched_index(repo)?.map(|index| (index, scope)),
         None => None,

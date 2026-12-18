@@ -172,18 +172,52 @@ impl Store {
         self.large_dir.join(&hex[..2]).join(&hex[2..])
     }
 
-    /// Whether a large file's contents are stored here.
+    /// Whether a large file's contents are stored here, as a regular file.
     pub fn contains_large(&self, id: &ObjectId) -> bool {
-        self.large_path(id).is_file()
+        fs::symlink_metadata(self.large_path(id)).is_ok_and(|metadata| metadata.is_file())
     }
 
     /// Stores a large file's contents from `reader`, as they are, durably,
-    /// and returns their ID: the blob ID the same contents would have.
-    pub fn write_large_from(&self, mut reader: impl Read) -> Result<ObjectId> {
+    /// and returns their ID: the blob ID the same contents would have. They
+    /// replace any stored copy, so a damaged one is repaired.
+    pub fn write_large_from(&self, reader: impl Read) -> Result<ObjectId> {
+        let (tmp, id, _) = self.write_large_tmp(reader, u64::MAX)?;
+        self.install_large(&tmp, &id)?;
+        Ok(id)
+    }
+
+    /// Stores a large file's contents from `reader`, such as a download,
+    /// only if they're at most `max` bytes and hash to `id`; nothing else
+    /// stored is touched otherwise. Returns their size.
+    pub fn write_large_expecting(&self, id: &ObjectId, reader: impl Read, max: u64) -> Result<u64> {
+        let (tmp, got, size) = self.write_large_tmp(reader, max)?;
+        if size > max {
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::TooLarge {
+                kind: "large file",
+                size,
+                max,
+            });
+        }
+        if got != *id {
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::Corrupt {
+                id: *id,
+                reason: "the contents received don't match its ID".to_owned(),
+            });
+        }
+        self.install_large(&tmp, id)?;
+        Ok(size)
+    }
+
+    /// Writes `reader` to a temporary file, at most `max` + 1 bytes, and
+    /// returns it, the ID of what it holds, and how many bytes that is.
+    fn write_large_tmp(&self, reader: impl Read, max: u64) -> Result<(PathBuf, ObjectId, u64)> {
         let tmp = self
             .staging_dir()?
             .join(format!("large-{}", random_suffix()));
-        let result = (|| -> Result<ObjectId> {
+        let mut reader = reader.take(max.saturating_add(1));
+        let result = (|| -> Result<(ObjectId, u64)> {
             let context = || format!("writing {}", tmp.display());
             let mut file = OpenOptions::new()
                 .write(true)
@@ -194,6 +228,7 @@ impl Store {
             hasher.update(ObjectKind::Blob.name().as_bytes());
             hasher.update(&[0]);
             let mut buffer = vec![0; 1 << 20];
+            let mut size: u64 = 0;
             loop {
                 let read = match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -201,49 +236,63 @@ impl Store {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => return Err(io_error("reading a large file to store")(err)),
                 };
+                size += read as u64;
                 hasher.update(&buffer[..read]);
                 file.write_all(&buffer[..read])
                     .map_err(io_error(context()))?;
             }
             file.sync_all().map_err(io_error(context()))?;
-            Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
+            Ok((ObjectId::from_bytes(*hasher.finalize().as_bytes()), size))
         })();
-        let id = match result {
-            Ok(id) => id,
+        match result {
+            Ok((id, size)) => Ok((tmp, id, size)),
             Err(err) => {
                 let _ = fs::remove_file(&tmp);
-                return Err(err);
+                Err(err)
             }
-        };
-        if self.contains_large(&id) {
-            let _ = fs::remove_file(&tmp);
-            self.note_reused(ObjectKind::Blob, id);
-            return Ok(id);
         }
-        let path = self.large_path(&id);
-        let dir = path.parent().expect("large paths have a parent");
-        fs::create_dir_all(dir).map_err(io_error(format!("creating {}", dir.display())))?;
-        fs::rename(&tmp, &path).map_err(io_error(format!("storing large file {id}")))?;
-        sync_dir(dir).map_err(io_error(format!("syncing {}", dir.display())))?;
-        Ok(id)
     }
 
-    /// Opens a large file's stored contents. A reader checks them against
-    /// the ID with [`LargeReader::finish`].
-    pub fn open_large(&self, id: &ObjectId) -> Result<LargeReader> {
+    /// Moves a temporary file whose contents hash to `id` into place,
+    /// replacing whatever is there.
+    fn install_large(&self, tmp: &Path, id: &ObjectId) -> Result<()> {
         let path = self.large_path(id);
-        let file = match fs::File::open(&path) {
+        let dir = path.parent().expect("large paths have a parent");
+        let stored = (|| -> Result<()> {
+            fs::create_dir_all(dir).map_err(io_error(format!("creating {}", dir.display())))?;
+            fs::rename(tmp, &path).map_err(io_error(format!("storing large file {id}")))?;
+            sync_dir(dir).map_err(io_error(format!("syncing {}", dir.display())))
+        })();
+        if stored.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        stored
+    }
+
+    /// Opens a large file's stored contents, never through a symlink. A
+    /// reader checks them against the ID with [`LargeReader::finish`].
+    pub fn open_large(&self, id: &ObjectId) -> Result<LargeReader> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = self.large_path(id);
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+        {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(StoreError::NotFound(*id));
             }
             Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
         };
-        let size = file
+        let metadata = file
             .metadata()
-            .map_err(io_error(format!("reading {}", path.display())))?
-            .len();
-        Ok(LargeReader::new(*id, size, Box::new(file)))
+            .map_err(io_error(format!("reading {}", path.display())))?;
+        if !metadata.is_file() {
+            return Err(StoreError::NotFound(*id));
+        }
+        Ok(LargeReader::new(*id, metadata.len(), Box::new(file)))
     }
 
     /// The IDs of every large file stored here.
@@ -258,6 +307,9 @@ impl Store {
         for dir in dirs {
             let dir = dir.map_err(io_error(context()))?;
             let prefix = dir.file_name();
+            if !is_prefix_dir(&dir) {
+                continue;
+            }
             for file in fs::read_dir(dir.path()).map_err(io_error(context()))? {
                 let file = file.map_err(io_error(context()))?;
                 let hex = format!(
@@ -559,6 +611,9 @@ impl Store {
         for dir in fs::read_dir(&self.objects_dir).map_err(io_error(context()))? {
             let dir = dir.map_err(io_error(context()))?;
             let prefix = dir.file_name();
+            if !is_prefix_dir(&dir) {
+                continue;
+            }
             for file in fs::read_dir(dir.path()).map_err(io_error(context()))? {
                 let file = file.map_err(io_error(context()))?;
                 let hex = format!(
@@ -867,6 +922,16 @@ fn claim_abandoned(path: &Path) -> io::Result<Option<Claim>> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// Whether a directory entry is one of the store's two-hex-digit
+/// directories. Anything else there, such as a file a tool left, isn't
+/// butter's and is ignored.
+fn is_prefix_dir(entry: &fs::DirEntry) -> bool {
+    let named = entry.file_name().to_str().is_some_and(|name| {
+        name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    named && entry.file_type().is_ok_and(|kind| kind.is_dir())
 }
 
 /// Reads a large file's contents, and checks they match the ID once read.

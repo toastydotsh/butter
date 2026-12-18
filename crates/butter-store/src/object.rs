@@ -57,9 +57,8 @@ pub trait StoredObject: Sized {
     fn decode(body: &[u8]) -> Result<Self, DecodeError>;
 }
 
-/// The kinds of tree entries. They match the file modes Git supports, so
-/// butter history can always be converted to Git; a large file converts to
-/// a Git LFS pointer.
+/// The kinds of tree entries. The first four match the file modes Git
+/// supports; large files are regular files kept apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     File,

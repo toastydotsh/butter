@@ -245,7 +245,7 @@ impl<'a> Client<'a> {
     ) -> Result<Response> {
         let mut headers = vec![(
             "Accept",
-            "application/json, application/x-butter-pack".to_owned(),
+            "application/json, application/x-butter-pack, application/octet-stream".to_owned(),
         )];
         if !matches!(body, Body::Empty) {
             headers.push(("Content-Type", content_type.to_owned()));

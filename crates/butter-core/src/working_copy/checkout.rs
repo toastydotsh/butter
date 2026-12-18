@@ -146,6 +146,11 @@ fn write_file(
             .and_then(|()| Ok(contents.finish()?));
         if let Err(err) = written {
             let _ = rustix::fs::unlinkat(tmp_dir, &tmp_name, AtFlags::empty());
+            // Damaged contents go, so the next try says the file isn't here
+            // and a fetch gets it again.
+            if matches!(err, Error::Store(butter_store::StoreError::Corrupt { .. })) {
+                let _ = store.delete_large(&entry.id);
+            }
             return Err(err);
         }
     } else {

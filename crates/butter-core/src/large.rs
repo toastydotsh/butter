@@ -19,6 +19,8 @@ use crate::repo::Repo;
 pub struct Policy {
     /// Files at least this many bytes are; `None` for no threshold.
     threshold: Option<u64>,
+    /// Files above this many bytes aren't, by size.
+    max: u64,
     patterns: Gitignore,
     /// Patterns left out because they don't parse.
     pub warnings: Vec<String>,
@@ -40,6 +42,7 @@ impl Policy {
         Policy {
             threshold: (config.threshold_mib > 0)
                 .then(|| config.threshold_mib.saturating_mul(1 << 20)),
+            max: config.max_mib.saturating_mul(1 << 20),
             patterns,
             warnings,
         }
@@ -49,23 +52,28 @@ impl Policy {
     pub fn none() -> Policy {
         Policy {
             threshold: None,
+            max: 0,
             patterns: Gitignore::empty(),
             warnings: Vec::new(),
         }
     }
 
     /// Whether a regular file at `path`, relative to the root, of `size`
-    /// bytes, is a large file.
+    /// bytes, is a large file: matched by a pattern, whatever its size, or
+    /// at least the threshold and at most the most.
     pub fn is_large(&self, path: &[u8], size: u64) -> bool {
         use std::os::unix::ffi::OsStrExt;
 
-        if self.threshold.is_some_and(|threshold| size >= threshold) {
+        let os_path = Path::new(std::ffi::OsStr::from_bytes(path));
+        if self
+            .patterns
+            .matched_path_or_any_parents(os_path, false)
+            .is_ignore()
+        {
             return true;
         }
-        let path = Path::new(std::ffi::OsStr::from_bytes(path));
-        self.patterns
-            .matched_path_or_any_parents(path, false)
-            .is_ignore()
+        self.threshold
+            .is_some_and(|threshold| size >= threshold && size <= self.max)
     }
 }
 

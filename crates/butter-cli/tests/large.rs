@@ -99,12 +99,20 @@ fn verify_checks_large_files_and_gc_deletes_unneeded_ones() {
     repo.butter(&["status"]);
     let kept = entry(&repo, "kept.bin").id;
 
-    // A large file that doesn't match its ID is damage.
+    // A large file that doesn't match its ID is damage. Checked without a
+    // snapshot, which would store the file on disk again and repair it.
     let path = large_path(&repo, &kept);
     let good = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"changed").unwrap();
-    let output = repo.command(&["verify"]).output().unwrap();
-    assert!(!output.status.success());
+    let report = butter_core::verify::verify(&repo.open()).unwrap();
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("kept.bin")),
+        "{:?}",
+        report.problems
+    );
     std::fs::write(&path, good).unwrap();
 
     for n in 0..3 {
@@ -125,4 +133,54 @@ fn verify_checks_large_files_and_gc_deletes_unneeded_ones() {
     repo.butter(&["gc"]);
     assert!(!large_path(&repo, &orphan).exists());
     assert!(large_path(&repo, &kept).is_file());
+}
+
+#[test]
+fn calling_every_file_large_doesnt_hide_a_leftover_secret() {
+    let repo = TestRepo::new();
+    repo.write(".butter.toml", "[large_files]\npatterns = [\"*.env\"]\n");
+    let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
+    repo.write("secret.env", &format!("TOKEN={token}\n"));
+    repo.butter(&["status"]);
+    assert_eq!(entry(&repo, "secret.env").kind, EntryKind::LargeFile);
+    std::fs::remove_file(repo.root.join("secret.env")).unwrap();
+    repo.butter(&["status"]);
+    let output = repo.command(&["timeline"]).output().unwrap();
+    let warnings = String::from_utf8_lossy(&output.stderr);
+    assert!(warnings.contains("left secret.env"), "{warnings}");
+}
+
+#[test]
+fn the_size_rule_stops_at_max_mib_but_patterns_dont() {
+    let repo = TestRepo::new();
+    repo.write(
+        ".butter.toml",
+        "[large_files]\nthreshold_mib = 1\nmax_mib = 1\npatterns = [\"keep.bin\"]\n",
+    );
+    repo.write("grown.log", &big(5));
+    repo.write("keep.bin", &big(6));
+    repo.butter(&["status"]);
+    assert_eq!(entry(&repo, "grown.log").kind, EntryKind::File);
+    assert_eq!(entry(&repo, "keep.bin").kind, EntryKind::LargeFile);
+}
+
+#[test]
+fn a_damaged_large_file_is_dropped_at_checkout_so_a_fetch_can_repair_it() {
+    let repo = TestRepo::new();
+    repo.write(".butter.toml", "[large_files]\nthreshold_mib = 1\n");
+    repo.write("video.bin", &big(7));
+    repo.butter(&["describe", "-m", "with video"]);
+    repo.butter(&["new"]);
+    let id = entry(&repo, "video.bin").id;
+    repo.butter(&["new", "-r", "root"]);
+    std::fs::write(large_path(&repo, &id), b"damaged").unwrap();
+
+    // Found before anything is recorded, and dropped, so nothing is left
+    // half done and a fetch can get it again.
+    let ops = repo.butter(&["op", "log"]);
+    let error = repo.butter_fails(&["undo"]);
+    assert!(error.contains("isn't here yet"), "{error}");
+    assert!(!large_path(&repo, &id).exists());
+    assert_eq!(repo.butter(&["op", "log"]), ops);
+    repo.butter(&["status"]);
 }

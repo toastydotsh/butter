@@ -56,8 +56,12 @@ pub struct LargeFilesConfig {
     /// Files at least this large, in MiB, are large files; 0 means none are
     /// by size. Defaults to 8.
     pub threshold_mib: u64,
+    /// Files larger than this, in MiB, aren't made large files by size,
+    /// and are left out, so an image or log that grows doesn't fill the
+    /// disk; patterns still make them large files. Defaults to 4096.
+    pub max_mib: u64,
     /// Paths that are always large files, in `.gitignore`'s syntax, such as
-    /// `*.psd`.
+    /// `*.psd`, whatever their size.
     pub patterns: Vec<String>,
 }
 
@@ -65,6 +69,7 @@ impl Default for LargeFilesConfig {
     fn default() -> Self {
         LargeFilesConfig {
             threshold_mib: 8,
+            max_mib: 4096,
             patterns: Vec::new(),
         }
     }

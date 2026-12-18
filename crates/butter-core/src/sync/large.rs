@@ -98,22 +98,23 @@ pub fn download(repo: &Repo, client: &Client, ids: &[ObjectId]) -> Result<u64> {
         if repo.store().contains_large(id) {
             continue;
         }
-        let mut body = client.get_large(id)?.take(budget.saturating_add(1));
-        let got = repo.store().write_large_from(&mut body)?;
-        let read = body.limit();
-        let size = budget.saturating_add(1) - read;
-        if got != *id {
-            let _ = repo.store().delete_large(&got);
-            let why = if size > budget {
-                format!("larger than {gib} GiB; raise `[sync] max_fetch_gib` if it really is")
-            } else {
-                "not the file asked for".to_owned()
-            };
-            return Err(Error::Sync(format!(
-                "the host sent large file {} {why}",
-                id.to_hex()
-            )));
-        }
+        let body = client.get_large(id)?;
+        let size = match repo.store().write_large_expecting(id, body, budget) {
+            Ok(size) => size,
+            Err(butter_store::StoreError::TooLarge { .. }) => {
+                return Err(Error::Sync(format!(
+                    "downloading large files stopped after {gib} GiB; run it again for the \
+                     rest, or raise `[sync] max_fetch_gib`"
+                )));
+            }
+            Err(butter_store::StoreError::Corrupt { .. }) => {
+                return Err(Error::Sync(format!(
+                    "the host sent large file {} with contents that aren't it",
+                    id.to_hex()
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
         budget = budget.saturating_sub(size);
         downloaded += size;
     }

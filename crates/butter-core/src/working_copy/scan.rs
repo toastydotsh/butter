@@ -409,7 +409,8 @@ fn sort_by_size(policy: &Policy, root: &Path, found: &mut Vec<Found>, skipped: &
         if !fits {
             skipped.push(Skipped {
                 path: root.join(OsStr::from_bytes(&file.path)),
-                reason: "it's larger than 4 GiB; make it a large file in `[large_files]`",
+                reason: "it's larger than 4 GiB and `[large_files] max_mib`; name it in \
+                         `[large_files] patterns` to keep it as a large file",
             });
         }
         fits

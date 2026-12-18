@@ -185,7 +185,11 @@ pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -
                 continue;
             };
             if entry.kind.is_large() {
-                if !store.contains_large(&entry.id) {
+                // Read whole, so damaged contents are found now, and dropped
+                // for a fetch to replace, rather than partway through a
+                // checkout already recorded.
+                if !large_is_intact(&store, &entry.id) {
+                    let _ = store.delete_large(&entry.id);
                     return Err(Error::LargeFileMissing(
                         String::from_utf8_lossy(&change.path).into_owned(),
                     ));
@@ -196,6 +200,14 @@ pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -
         }
     }
     Ok(())
+}
+
+/// Whether a large file is here and its contents match its ID.
+fn large_is_intact(store: &Store, id: &ObjectId) -> bool {
+    let Ok(mut contents) = store.open_large(id) else {
+        return false;
+    };
+    std::io::copy(&mut contents, &mut std::io::sink()).is_ok() && contents.finish().is_ok()
 }
 
 /// Whether a commit the current view shows, or one of its ancestors,
@@ -304,6 +316,12 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
             .ok_or_else(|| Error::Review(format!("event #{index} has no file {shown}")))?,
     };
     let object = entry.id;
+    if repo.store().contains_large(&object) {
+        return Err(Error::Review(format!(
+            "{shown} in event #{index} is also stored as a large file, which removing \
+             doesn't reach"
+        )));
+    }
     match repo.store().kind(&object) {
         Ok(ObjectKind::Blob) => {}
         Ok(_) => {
@@ -445,6 +463,24 @@ pub fn remove(repo: &mut Repo, plan: &Plan, signature: &str) -> Result<String> {
     Ok(reviewer.name)
 }
 
+/// A large file's contents, if they're here, match their ID, and are small
+/// enough to scan.
+fn read_large_at_most(repo: &Repo, id: &ObjectId) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut reader = repo.store().open_large(id).ok()?;
+    if reader.size() > MAX_SCANNED_LEN {
+        return None;
+    }
+    let mut contents = Vec::new();
+    (&mut reader)
+        .take(MAX_SCANNED_LEN + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    reader.finish().ok()?;
+    Some(contents)
+}
+
 /// File contents an edit event left that the change's commit doesn't have,
 /// in which the scanner found what may be a secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -475,6 +511,7 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
     let mut scan = Scan::default();
     let mut seen = HashSet::new();
     let mut kept: Option<HashSet<ObjectId>> = None;
+    let mut candidates_large = Vec::new();
     // The files to scan, in timeline order: the event, path, and contents.
     let mut candidates = Vec::new();
     for (position, event) in events.iter().enumerate() {
@@ -489,11 +526,7 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             let Some(entry) = change.after else {
                 continue;
             };
-            // Large files are kept apart, and never scanned.
-            if entry.kind.is_large() {
-                continue;
-            }
-            if !seen.insert(entry.id) || !repo.store().contains(&entry.id) {
+            if !seen.insert(entry.id) {
                 continue;
             }
             if kept.is_none() {
@@ -501,6 +534,21 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
                 kept = Some(files.values().map(|file| file.id).collect());
             }
             if kept.as_ref().is_some_and(|kept| kept.contains(&entry.id)) {
+                continue;
+            }
+            // Large files are scanned too when they're here and small, so a
+            // project can't turn scanning off by calling every file large;
+            // the rest count as unscanned.
+            if entry.kind.is_large() {
+                match read_large_at_most(repo, &entry.id) {
+                    Some(contents) => {
+                        candidates_large.push((position as u64, change.path, entry.id, contents))
+                    }
+                    None => scan.unscanned += 1,
+                }
+                continue;
+            }
+            if !repo.store().contains(&entry.id) {
                 continue;
             }
             candidates.push((position as u64, change.path, entry.id));
@@ -523,6 +571,17 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             }
         })
         .collect();
+    for (event, path, object, contents) in candidates_large {
+        let rules = rules_in(scanner, &contents);
+        if !rules.is_empty() {
+            scan.leftovers.push(Leftover {
+                event,
+                path,
+                object,
+                rules,
+            });
+        }
+    }
     for ((_, _, id), rules) in candidates.iter().zip(&results) {
         if let Some(rules) = rules.as_ref().filter(|rules| !rules.is_empty()) {
             cache.remember(*id, rules);

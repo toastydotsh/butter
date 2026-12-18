@@ -477,11 +477,23 @@ fn downloaded_large_files_must_match_their_id() {
         );
     let client = Client::new(&script, base());
     let error = super::large::download(&repo, &client, &[wanted]).unwrap_err();
-    assert!(
-        error.to_string().contains("not the file asked for"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("aren't it"), "{error}");
     assert!(repo.store().list_large().unwrap().is_empty());
+
+    // Sent another large file that's here already: it stays.
+    let mine = repo.store().write_large_from(&b"already mine"[..]).unwrap();
+    let script = Script::default()
+        .json(200, info_with(&["large-files"]))
+        .raw(
+            200,
+            "application/octet-stream",
+            b"already mine".to_vec(),
+            false,
+        );
+    let client = Client::new(&script, base());
+    assert!(super::large::download(&repo, &client, &[wanted]).is_err());
+    assert!(repo.store().contains_large(&mine));
+    assert!(!repo.store().contains_large(&wanted));
 
     let script = Script::default()
         .json(200, info_with(&["large-files"]))
