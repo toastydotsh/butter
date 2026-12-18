@@ -104,7 +104,7 @@ A failed request returns a 4xx or 5xx status and a JSON body:
 | 403 | `protected_bookmark` | The host's policy forbids this bookmark update. |
 | 404 | `not_found` | It doesn't exist, isn't published, or the user may not read the repository. |
 | 409 | `stale_bookmark` | A bookmark's `old` value doesn't match. `bookmarks` maps each requested name to its current target or `null`. |
-| 409 | `missing_objects` | The push refers to objects that are neither in it nor published. `missing` lists up to 100 of their IDs. |
+| 409 | `missing_objects` | The push refers to objects or large files that are neither in it nor published. `missing` lists up to 100 of their IDs, of either. |
 | 413 | `too_large` | A limit was exceeded. |
 | 429 | `rate_limited` | Try again later; a `Retry-After` header SHOULD say when. |
 | 5xx | `internal` | The host failed. |
@@ -529,13 +529,19 @@ The host MUST, in order:
 3. Read the pack apart from published data, and validate it as above:
    `bad_pack` or `too_large`.
 4. Check that everything reachable from each `new` is in the pack or
-   published: 409 `missing_objects`.
+   published, and, with the `large-files` feature, that each large file in
+   those commits' trees is published or uploaded to this repository: 409
+   `missing_objects`. Then check that each of those large files' entries
+   has the contents' size and SHA-256: 400 `bad_pack`.
 5. Apply its policy, such as refusing updates that aren't fast-forwards:
    403 `protected_bookmark`.
 6. Make the pack's objects, reviews, and segments durable.
 7. In one atomic step: check that every bookmark's `old` still matches, that
-   every `new`'s objects are still published or in this pack, and update all
-   bookmarks, or none: 409 `stale_bookmark`.
+   every `new`'s objects are still published or in this pack and its large
+   files still published or uploaded, and update all bookmarks, or none:
+   409 `stale_bookmark`, or 409 `missing_objects` for a large file whose
+   upload expired since step 4. Large files the step publishes are kept
+   from then on.
 8. Respond.
 
 If any step fails, nothing from the push becomes visible, and the host
@@ -765,24 +771,27 @@ MUST NOT reveal through this that it stores a large file for another
 repository.
 
 `PUT /butter/v1/large/<id>`, with a session, and the contents as the body
-with `Content-Type: application/octet-stream`, uploads one. The host checks
-that the user may push (403 `forbidden`), and hashes the whole body,
-refusing contents that don't hash to the ID (400 `bad_request`) or are
-larger than it allows (413 `too_large`). It keeps their size and SHA-256
-with them. Only then does it count the large file as uploaded to this
-repository, even if it stores the same contents for another, and answer
-`200` with `{}`; a repeat upload succeeds the same way. A host keeps an upload for at least a day after the last check or
-upload that named it, and for good once a push publishes it, so a check's
-answer stays true until the push that follows it.
+with `Content-Type: application/octet-stream`, uploads one. The body may be
+chunked; a host MAY answer 413 `too_large` as soon as it has read more than
+it allows. The host checks that the user may push (403 `forbidden`), and
+hashes the whole body, refusing contents that don't hash to the ID (400
+`bad_request`) or are larger than it allows (413 `too_large`). It keeps
+their size and SHA-256 with them. Only then does it count the large file as
+uploaded to this repository, even if it stores the same contents for
+another, and answer `200` with `{}`; a repeat upload succeeds the same way.
+A host keeps an upload for at least a day after the last check or upload
+that named it, and for good once a push publishes it, so a check's answer
+stays true until the push that follows it.
 
-A push checks large files like objects: every large file in the trees of
-the commits reachable from a `new` must be published, or uploaded to this
-repository, or the push fails with 409 `missing_objects`, listing it. Each
-of those entries' size and SHA-256 must be the contents', or the push fails
-with 400 `bad_pack`, so a published entry always describes its contents. A
-client that gets `missing_objects` listing only large files it uploaded,
-such as ones the host dropped, uploads them again and resends the push
-once.
+A push checks large files like objects, in steps 4 and 7: every large
+file in the trees of the commits reachable from a `new` must be published,
+or uploaded to this repository, or the push fails with 409
+`missing_objects`, listing it. Each of those entries' size and SHA-256 must
+be the contents', or the push fails with 400 `bad_pack`, so a published
+entry always describes its contents. A client that gets `missing_objects`
+listing only large files, such as uploads the host dropped, asks again
+about every large file the push has, uploads the ones the host lacks, and
+resends the push once.
 
 `GET /butter/v1/large/<id>`, with a session unless the repository is
 public, answers `200` with the contents as `application/octet-stream`,
@@ -794,8 +803,9 @@ size, and SHA-256. Since it knows the sizes first, it can refuse a
 download past its own limit before asking for anything.
 
 Removing file contents, as butter's `remove-file` does, removes a large
-file only from the client's store. Contents only a timeline refers to were
-never uploaded, and published contents can't be removed.
+file only from the client's store. A host keeps every large file it
+published, including ones only an abandoned or rewritten commit refers to,
+and no removal reaches them.
 
 ## Limits a client applies
 

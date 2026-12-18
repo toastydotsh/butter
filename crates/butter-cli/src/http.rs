@@ -69,7 +69,7 @@ impl Transport for Https {
             }
             Body::Reader(reader) => {
                 let request = builder
-                    .body(ureq::SendBody::from_owned_reader(MinRate::standard(reader)))
+                    .body(ureq::SendBody::from_owned_reader(MinRate::sending(reader)))
                     .map_err(io::Error::other)?;
                 self.agent.run(request).map_err(to_io)?
             }
@@ -94,7 +94,7 @@ impl Transport for Https {
             status,
             content_type,
             encoded,
-            body: Box::new(MinRate::standard(response.into_body().into_reader())),
+            body: Box::new(MinRate::receiving(response.into_body().into_reader())),
         })
     }
 }

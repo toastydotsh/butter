@@ -430,6 +430,7 @@ fn a_push_uploads_again_a_large_file_the_host_dropped_and_tries_once_more() {
         .json(200, info_with(&["large-files"]))
         .json(200, json!({"missing": []}))
         .json(409, dropped.clone())
+        .json(200, json!({"missing": [large.to_hex()]}))
         .json(200, json!({}))
         .echo_push();
     let client = Client::new(&script, base());
@@ -454,6 +455,7 @@ fn a_push_uploads_again_a_large_file_the_host_dropped_and_tries_once_more() {
         .json(200, info_with(&["large-files"]))
         .json(200, json!({"missing": []}))
         .json(409, dropped.clone())
+        .json(200, json!({"missing": [other.to_hex()]}))
         .json(200, json!({}))
         .json(409, dropped);
     let client = Client::new(&script, base());

@@ -277,9 +277,14 @@ fn retry_for_large<T>(
     };
     match send() {
         Err(err) => match missing_large(&err) {
-            Some(ids) => {
-                for id in &ids {
-                    super::large::upload(repo, client, id)?;
+            // The host lists at most 100, so it's asked again about all of
+            // them, and any it lacks are uploaded again.
+            Some(_) => {
+                let ids: Vec<ObjectId> = large.iter().copied().collect();
+                for batch in ids.chunks(super::large::MAX_CHECK) {
+                    for id in client.large_missing(batch)? {
+                        super::large::upload(repo, client, &id)?;
+                    }
                 }
                 send()
             }

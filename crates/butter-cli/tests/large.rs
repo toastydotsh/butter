@@ -191,3 +191,24 @@ fn a_damaged_large_file_is_dropped_at_checkout_so_a_fetch_can_repair_it() {
     assert_eq!(repo.butter(&["op", "log"]), ops);
     repo.butter(&["status"]);
 }
+
+#[test]
+fn a_damaged_stored_copy_doesnt_stop_snapshots_and_is_stored_again() {
+    let repo = TestRepo::new();
+    repo.write(".butter.toml", "[large_files]\nthreshold_mib = 1\n");
+    repo.write("video.bin", &big(8));
+    repo.butter(&["status"]);
+    let id = entry(&repo, "video.bin").id;
+    std::fs::write(large_path(&repo, &id), b"damaged").unwrap();
+
+    // Another file changes, so the tree is written again.
+    repo.write("notes.txt", "more");
+    repo.butter(&["status"]);
+    assert_eq!(entry(&repo, "notes.txt").kind, EntryKind::File);
+    assert_eq!(
+        std::fs::read_to_string(large_path(&repo, &id)).unwrap(),
+        big(8)
+    );
+    let verified = repo.butter(&["verify"]);
+    assert!(verified.ends_with("everything is intact.\n"), "{verified}");
+}

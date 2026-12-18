@@ -436,8 +436,8 @@ type Update = (Vec<u8>, Option<FileState>);
 
 /// Splits `found` into the files to read again, and updated entries for
 /// files that didn't change but whose hard links did, which needn't be
-/// read. A large file whose stored copy is gone is read again, which
-/// stores it again.
+/// read. A large file whose stored copy is gone or damaged is read again,
+/// which stores it again.
 fn to_read(
     store: &Store,
     found: Vec<Found>,
@@ -450,7 +450,7 @@ fn to_read(
         match known.get(&file.path) {
             Some(known)
                 if is_unchanged(Some(known), &file, racy_after)
-                    && (!known.kind.is_large() || store.contains_large(&known.id)) =>
+                    && (!known.kind.is_large() || store.large_meta(&known.id).is_ok()) =>
             {
                 if known.linked != (file.links > 1) {
                     let state = FileState {

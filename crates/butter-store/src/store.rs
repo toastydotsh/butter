@@ -184,6 +184,9 @@ impl Store {
     pub fn write_large_from(&self, reader: impl Read) -> Result<(ObjectId, LargeMeta)> {
         let (tmp, id, meta) = self.write_large_tmp(reader, u64::MAX)?;
         self.install_large(&tmp, &id, &meta)?;
+        // A removal could delete them before the operation naming them is
+        // recorded, which checks.
+        self.note_reused(ObjectKind::Blob, id);
         Ok((id, meta))
     }
 
@@ -272,9 +275,9 @@ impl Store {
             let _ = fs::remove_file(tmp);
             return stored;
         }
-        // After the rename, which changes the file's ctime. Without a
-        // record, the next use reads the contents again, so failing to
-        // write one loses nothing.
+        // Stamped after the rename, so the record holds whatever the rename
+        // did to the file's ctime. Without a record, the next use reads the
+        // contents again, so failing to write one loses nothing.
         if let Ok(Some(stamp)) = self.large_stamp(id) {
             let _ = self.write_large_meta(id, meta, &stamp);
         }
@@ -1062,8 +1065,8 @@ pub fn hash_large(contents: &[u8]) -> (ObjectId, LargeMeta) {
 const LARGE_META_LEN: usize = 88;
 
 /// What identifies a stored large file's contents as they were written:
-/// replacing or writing to it changes its inode or ctime, which nothing
-/// short of root can set.
+/// replacing or writing to it changes its inode or ctime, which no process
+/// can set back without changing the clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LargeStamp {
     size: u64,

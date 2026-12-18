@@ -17,7 +17,7 @@ use crate::repo::Repo;
 pub const FEATURE: &str = "large-files";
 
 /// The most large files asked about at once.
-const MAX_CHECK: usize = 1000;
+pub(crate) const MAX_CHECK: usize = 1000;
 
 /// The large files in `commits`' trees that aren't in `known`, what the
 /// host already has published.

@@ -161,9 +161,9 @@ pub(crate) fn check_reused(repo: &Repo, reused: &[ObjectId]) -> Result<()> {
         return Ok(());
     }
     let recorded = recorded(repo.repo_dir())?;
-    let lost = reused
-        .iter()
-        .any(|id| recorded.contains(id) && !repo.store().contains(id));
+    let lost = reused.iter().any(|id| {
+        recorded.contains(id) && !repo.store().contains(id) && !repo.store().contains_large(id)
+    });
     if lost {
         return Err(Error::RemovedWhileRunning);
     }

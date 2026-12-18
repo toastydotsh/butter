@@ -92,7 +92,22 @@ pub struct LargeFile {
     pub meta: LargeMeta,
 }
 
-/// The large files in `tree`, every one, or only the ones not stored here.
+/// Whether a large file is here and intact, read only if it changed since
+/// it was stored. A damaged copy is deleted, so a fetch replaces it.
+fn is_intact(repo: &Repo, id: &ObjectId) -> Result<bool> {
+    match repo.store().large_meta(id) {
+        Ok(_) => Ok(true),
+        Err(butter_store::StoreError::NotFound(_)) => Ok(false),
+        Err(butter_store::StoreError::Corrupt { .. }) => {
+            repo.store().delete_large(id)?;
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The large files in `tree`, every one, or only the ones not stored here
+/// intact.
 pub fn in_tree(repo: &Repo, tree: &ObjectId, only_missing: bool) -> Result<Vec<LargeFile>> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
@@ -108,8 +123,8 @@ pub fn in_tree(repo: &Repo, tree: &ObjectId, only_missing: bool) -> Result<Vec<L
             if entry.kind == EntryKind::Tree {
                 pending.push((path, entry.id));
             } else if let Some(meta) = entry.large
-                && (!only_missing || !repo.store().contains_large(&entry.id))
                 && seen.insert(entry.id)
+                && (!only_missing || !is_intact(repo, &entry.id)?)
             {
                 found.push(LargeFile {
                     path,
