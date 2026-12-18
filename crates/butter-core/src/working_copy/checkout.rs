@@ -283,22 +283,40 @@ fn preflight(
 /// collide too; a directory shared by several files doesn't collide with
 /// itself.
 fn case_collision(paths: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut seen: HashMap<String, &[u8]> = HashMap::new();
+    let mut seen: HashMap<Vec<u8>, &[u8]> = HashMap::new();
     for path in paths {
         let mut name = path.as_slice();
         while !name.is_empty() {
-            let folded = String::from_utf8_lossy(name).to_lowercase();
-            match seen.get(&folded) {
+            match seen.get(&fold_case(name)) {
                 Some(other) if *other != name => return Some((other.to_vec(), name.to_vec())),
-                Some(_) => {}
+                // Seen as it is, so its own parents were checked then.
+                Some(_) => break,
                 None => {
-                    seen.insert(folded, name);
+                    seen.insert(fold_case(name), name);
                 }
             }
             name = split_parent(name).0;
         }
     }
     None
+}
+
+/// A name with case folded away: Unicode lowercase for text, and ASCII
+/// lowercase, marked apart, for names that aren't UTF-8, so two different
+/// invalid bytes never fold to the same name.
+fn fold_case(name: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(name) {
+        Ok(text) => {
+            let mut folded = vec![b't'];
+            folded.extend_from_slice(text.to_lowercase().as_bytes());
+            folded
+        }
+        Err(_) => {
+            let mut folded = vec![b'b'];
+            folded.extend(name.to_ascii_lowercase());
+            folded
+        }
+    }
 }
 
 /// Checks that the file on disk at a changed path is one checkout expects,
@@ -561,6 +579,8 @@ fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> i
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn names_that_differ_only_in_case_collide() {
         let paths = |names: &[&str]| -> Vec<Vec<u8>> {
@@ -573,9 +593,9 @@ mod tests {
         assert!(collision(&["\u{c9}t\u{e9}", "\u{e9}t\u{e9}"]));
         assert!(!collision(&["a/x", "a/y", "b"]));
         assert!(!collision(&["foo", "foobar"]));
+        let invalid = |byte: u8| vec![b'a', byte];
+        assert!(case_collision(&[invalid(0xff), invalid(0xfe)]).is_none());
     }
-
-    use super::*;
 
     #[test]
     fn never_enters_a_directory_that_is_butters_own() {

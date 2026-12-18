@@ -272,7 +272,9 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
         // of files this filesystem can't hold, fails that, but then there's
         // nothing to record if nothing but `.butter` is there.
         if let Err(err) = working_copy::snapshot(&mut other) {
-            let pending = working_copy::first_checkout_pending(&other)?;
+            // A damaged state says nothing about the checkout; the
+            // snapshot's error is the one to report.
+            let pending = working_copy::first_checkout_pending(&other).unwrap_or(false);
             if !pending {
                 return Err(err);
             }
