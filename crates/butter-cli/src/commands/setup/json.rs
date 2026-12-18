@@ -384,6 +384,7 @@ impl Parser<'_> {
         let digits = self
             .bytes
             .get(self.at + 1..self.at + 5)
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
             .and_then(|digits| std::str::from_utf8(digits).ok())
             .and_then(|digits| u32::from_str_radix(digits, 16).ok())
             .ok_or_else(|| self.error("a bad \\u escape"))?;
@@ -403,8 +404,12 @@ impl Parser<'_> {
         if self.bytes.get(self.at) == Some(&b'-') {
             self.at += 1;
         }
+        let first = self.at;
         if !digits(self) {
             return Err(self.error("a number without digits"));
+        }
+        if self.bytes[first] == b'0' && self.at - first > 1 {
+            return Err(self.error("a number with a leading zero"));
         }
         if self.bytes.get(self.at) == Some(&b'.') {
             self.at += 1;
@@ -447,7 +452,8 @@ mod tests {
             "[1,]",
             "{\"a\": 1} x",
             "{'a': 1}",
-            "01x",
+            "01",
+            "\"\\u+123\"",
             "\"\\ud800\"",
         ] {
             assert!(Json::parse(text).is_err(), "{text}");

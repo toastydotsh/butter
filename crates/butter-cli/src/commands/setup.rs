@@ -188,6 +188,7 @@ fn report(env: &Env, done: &[(Part, Result<Outcome>)]) -> Result<()> {
                 println!("  {what}: already set up in {}", shown(env, path));
             }
             Ok(Outcome::Created(path)) => println!("  {what}: wrote {}", shown(env, path)),
+            Ok(Outcome::Updated(path)) => println!("  {what}: updated {}", shown(env, path)),
             Ok(Outcome::Changed { path, backup }) => println!(
                 "  {what}: updated {}, with the old one kept as {}",
                 shown(env, path),
@@ -201,7 +202,11 @@ fn report(env: &Env, done: &[(Part, Result<Outcome>)]) -> Result<()> {
     }
     let changed = |wanted: Part| {
         done.iter().any(|(part, outcome)| {
-            *part == wanted && matches!(outcome, Ok(Outcome::Created(_) | Outcome::Changed { .. }))
+            *part == wanted
+                && matches!(
+                    outcome,
+                    Ok(Outcome::Created(_) | Outcome::Changed { .. } | Outcome::Updated(_))
+                )
         })
     };
     if changed(Part::Harness(Harness::Codex)) {
@@ -213,11 +218,8 @@ fn report(env: &Env, done: &[(Part, Result<Outcome>)]) -> Result<()> {
              compinit` to ~/.zshrc, before butter's line."
         );
     }
-    if done
-        .iter()
-        .any(|(part, outcome)| matches!(part, Part::Shell(_)) && outcome.is_ok())
-    {
-        println!("Open a new shell for its changes.");
+    if Shell::ALL.iter().any(|shell| changed(Part::Shell(*shell))) {
+        println!("Open a new shell to use it.");
     }
     if failed > 0 {
         bail!("{failed} of the changes couldn't be made");

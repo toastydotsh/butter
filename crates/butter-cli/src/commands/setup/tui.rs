@@ -374,12 +374,27 @@ impl Model {
                         "butter setup will:",
                         "Each file it changes is backed up next to it first.",
                     );
-                    for (step, file) in steps {
+                    // Each step takes two lines; on a short terminal, what
+                    // doesn't fit is counted rather than cut off.
+                    let room = (area.height as usize).saturating_sub(lines.len() + 1) / 2;
+                    let shown = if steps.len() > room {
+                        room.saturating_sub(1)
+                    } else {
+                        steps.len()
+                    };
+                    let hidden = steps.len() - shown;
+                    for (step, file) in steps.into_iter().take(shown) {
                         lines.push(Line::from(vec![
                             Span::styled("  • ", Style::new().fg(ACCENT)),
                             Span::raw(step),
                         ]));
                         lines.push(Line::styled(format!("    {file}"), Style::new().fg(DIM)));
+                    }
+                    if hidden > 0 {
+                        lines.push(Line::styled(
+                            format!("  … and {hidden} more; make the terminal taller to see them"),
+                            Style::new().fg(DIM),
+                        ));
                     }
                 }
                 "enter go ahead · esc back · ctrl+c quit"
@@ -742,6 +757,17 @@ mod tests {
         press(&mut model, KeyCode::Enter);
         let review = screen(&model);
         assert!(review.contains("enter go ahead"), "{review}");
+        // On a short terminal, the rest are counted.
+        let mut terminal = Terminal::new(TestBackend::new(90, 14)).unwrap();
+        terminal.draw(|frame| model.view(frame, &env())).unwrap();
+        let short: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(short.contains("more; make the terminal taller"), "{short}");
         assert!(
             review.contains("for nu\n    ~/.config/nushell/autoload/butter.nu"),
             "{review}"

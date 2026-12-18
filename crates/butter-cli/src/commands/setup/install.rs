@@ -114,6 +114,8 @@ pub enum Outcome {
     Created(PathBuf),
     /// The file was changed, and its old contents kept at the backup.
     Changed { path: PathBuf, backup: PathBuf },
+    /// butter's own file was brought up to date.
+    Updated(PathBuf),
 }
 
 /// Where writing to `path` should go: through a symlink, to the file it
@@ -127,32 +129,30 @@ fn target_of(path: &Path) -> Result<PathBuf> {
 }
 
 /// Writes `contents` to `path`, which had `old`, or nothing: atomically,
-/// keeping its permissions, after copying the old contents beside it. If
-/// the file changed since `old` was read, nothing is written.
-fn write_file(path: &Path, old: Option<&str>, contents: &str) -> Result<Outcome> {
+/// keeping its permissions, after copying the old contents beside it unless
+/// `ours`, a file butter wrote itself. If the file changed since `old` was
+/// read, nothing is written.
+fn write_file(path: &Path, old: Option<&str>, contents: &str, ours: bool) -> Result<Outcome> {
     if old == Some(contents) {
         return Ok(Outcome::Unchanged(path.to_owned()));
     }
     let target = target_of(path)?;
     let dir = target.parent().context("a file to write has a directory")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    let unwritable = || {
+        format!(
+            "can't write in {}; if something else manages {}, add butter's part there",
+            dir.display(),
+            path.display()
+        )
+    };
+    std::fs::create_dir_all(dir).with_context(unwritable)?;
     let mode = std::fs::metadata(&target)
         .map(|metadata| metadata.permissions().mode() & 0o7777)
         .ok();
-    let backup = match old {
-        Some(old) => Some(write_backup(&target, old, mode.unwrap_or(0o600))?),
-        None => None,
-    };
     let mut file = tempfile::Builder::new()
         .prefix(".butter-setup-")
         .tempfile_in(dir)
-        .with_context(|| {
-            format!(
-                "can't write in {}; if something else manages {}, add butter's part there",
-                dir.display(),
-                path.display()
-            )
-        })?;
+        .with_context(unwritable)?;
     file.write_all(contents.as_bytes())
         .with_context(|| format!("writing {}", target.display()))?;
     // An existing file keeps its permissions; a new one gets the usual.
@@ -172,14 +172,23 @@ fn write_file(path: &Path, old: Option<&str>, contents: &str) -> Result<Outcome>
             path.display()
         );
     }
-    file.persist(&target)
-        .with_context(|| format!("writing {}", target.display()))?;
-    Ok(match backup {
-        Some(backup) => Outcome::Changed {
+    let backup = match old {
+        Some(old) if !ours => Some(write_backup(&target, old, mode.unwrap_or(0o600))?),
+        _ => None,
+    };
+    if let Err(err) = file.persist(&target) {
+        if let Some(backup) = &backup {
+            let _ = std::fs::remove_file(backup);
+        }
+        return Err(err).with_context(|| format!("writing {}", target.display()));
+    }
+    Ok(match (old, backup) {
+        (_, Some(backup)) => Outcome::Changed {
             path: path.to_owned(),
             backup,
         },
-        None => Outcome::Created(path.to_owned()),
+        (Some(_), None) => Outcome::Updated(path.to_owned()),
+        (None, None) => Outcome::Created(path.to_owned()),
     })
 }
 
@@ -260,7 +269,7 @@ pub fn set_config(
     if let Some(key) = key {
         set("sync", "key", key)?;
     }
-    write_file(path, old.as_deref(), &document.to_string())
+    write_file(path, old.as_deref(), &document.to_string(), false)
 }
 
 /// The command a hook entry runs, as Claude Code writes it, `command` and
@@ -376,7 +385,12 @@ pub fn install_harness(env: &Env, harness: Harness) -> Result<Outcome> {
         }
         Harness::Opencode | Harness::Pi => harness.payload().to_owned(),
     };
-    write_file(&path, old.as_deref(), &contents)
+    // An earlier butter's plugin is replaced without a backup.
+    let ours = matches!(harness, Harness::Opencode | Harness::Pi)
+        && old
+            .as_deref()
+            .is_some_and(|old| old.contains("[\"hook\", \"event\"]"));
+    write_file(&path, old.as_deref(), &contents, ours)
 }
 
 /// Whether butter's hooks or plugin are in `harness` already.
@@ -491,7 +505,13 @@ pub fn install_shell(env: &Env, shell: Shell, integration: &str) -> Result<Outco
             ),
         },
     };
-    write_file(&path, old.as_deref(), &contents)
+    // butter's own files, nushell's and fish's, are replaced without a
+    // backup.
+    let ours = matches!(shell, Shell::Nu | Shell::Fish)
+        && old.as_deref().is_some_and(|old| {
+            old.starts_with("# butter shell integration") || loads_integration(old)
+        });
+    write_file(&path, old.as_deref(), &contents, ours)
 }
 
 /// Whether `shell`'s startup loads butter's integration as it is now. A
@@ -716,9 +736,18 @@ mod tests {
         assert!(shell_installed(&env, Shell::Bash, ""));
 
         // nushell's copy counts only while it's what butter writes now.
-        install_shell(&env, Shell::Nu, "# version 1\n").unwrap();
-        assert!(shell_installed(&env, Shell::Nu, "# version 1\n"));
-        assert!(!shell_installed(&env, Shell::Nu, "# version 2\n"));
+        let v1 = "# butter shell integration for nushell, 1\n";
+        let v2 = "# butter shell integration for nushell, 2\n";
+        install_shell(&env, Shell::Nu, v1).unwrap();
+        assert!(shell_installed(&env, Shell::Nu, v1));
+        assert!(!shell_installed(&env, Shell::Nu, v2));
+        // An earlier butter's copy is brought up to date, with no backup.
+        let path = Shell::Nu.file(&env);
+        assert_eq!(
+            install_shell(&env, Shell::Nu, v2).unwrap(),
+            Outcome::Updated(path.clone())
+        );
+        assert!(!path.with_file_name("butter.nu.before-butter").exists());
     }
 
     #[test]

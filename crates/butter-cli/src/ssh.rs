@@ -48,6 +48,9 @@ struct Lookup {
     ssh_add: PathBuf,
     /// Where `~` and `~/.ssh/id_ed25519` are.
     home: PathBuf,
+    /// How long to wait for the agent to list its keys; signing in waits
+    /// as long as it takes, as a password manager may ask first.
+    timeout: Option<std::time::Duration>,
 }
 
 /// A public key from one line of text, as in a `.pub` file or
@@ -121,6 +124,7 @@ impl Signer {
             agent,
             ssh_add,
             home,
+            timeout: None,
         };
         let (public, key) = match spec.map(str::trim) {
             Some(text) if let Some(public) = parse(text) => (public, Key::InAgent),
@@ -266,9 +270,10 @@ pub struct AgentKey {
 
 /// The keys the agent `[sync]` names, or `$SSH_AUTH_SOCK`, holds.
 pub fn agent_keys(sync: &SyncConfig) -> Vec<AgentKey> {
-    let Ok(lookup) = Lookup::from_config(sync) else {
+    let Ok(mut lookup) = Lookup::from_config(sync) else {
         return Vec::new();
     };
+    lookup.timeout = Some(std::time::Duration::from_secs(5));
     lookup
         .agent_keys()
         .iter()
@@ -286,6 +291,7 @@ impl Lookup {
             agent: sync.agent.as_deref().map(|agent| expand_home(&home, agent)),
             ssh_add: PathBuf::from("ssh-add"),
             home,
+            timeout: None,
         })
     }
 
@@ -301,24 +307,42 @@ impl Lookup {
         let Ok(mut child) = retry_busy(|| command.spawn()) else {
             return Vec::new();
         };
-        // An agent that doesn't answer, such as a locked one, mustn't hold
-        // up the command; it's treated as holding no keys.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Vec::new();
+        // Read as it comes, so a long listing never fills the pipe.
+        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+            out
+        });
+        let status = match self.timeout {
+            None => child.wait(),
+            // An agent that doesn't answer, such as a locked one, mustn't
+            // hold up what's only listing keys; it holds none, then.
+            Some(timeout) => {
+                let deadline = std::time::Instant::now() + timeout;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Vec::new();
+                        }
+                    }
                 }
             }
-        }
-        let Ok(output) = child.wait_with_output() else {
+        };
+        let stdout = reader.join().unwrap_or_default();
+        let Ok(status) = status else {
             return Vec::new();
+        };
+        let output = std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
         };
         if !output.status.success() {
             return Vec::new();
