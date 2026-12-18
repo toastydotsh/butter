@@ -362,10 +362,14 @@ pub(crate) fn slice<'a>(chunk: &'a [u8], location: &Location) -> io::Result<&'a 
         .ok_or_else(|| other("a pack index points outside its chunk"))
 }
 
-/// A chunk waiting to be compressed, and the objects in it.
+/// A chunk waiting to be compressed: its objects' IDs and bodies, and how
+/// many bytes they come to with a kind byte each. The thread that
+/// compresses the chunk also puts it together, so adding an object copies
+/// nothing.
 struct OpenChunk {
-    data: Vec<u8>,
-    objects: Vec<(ObjectId, u32, u32)>,
+    tag: u8,
+    objects: Vec<(ObjectId, Vec<u8>)>,
+    bytes: usize,
 }
 
 struct Shared {
@@ -384,7 +388,16 @@ impl Shared {
 
     fn compress_and_write(&self, chunk: OpenChunk) {
         let result = (|| -> io::Result<()> {
-            let compressed = zstd::bulk::compress(&chunk.data, CHUNK_LEVEL)?;
+            let mut data = Vec::with_capacity(chunk.bytes);
+            let mut objects = Vec::with_capacity(chunk.objects.len());
+            for (id, body) in chunk.objects {
+                let offset = data.len() as u32;
+                data.push(chunk.tag);
+                data.extend_from_slice(&body);
+                objects.push((id, offset, body.len() as u32 + 1));
+            }
+            let compressed = zstd::bulk::compress(&data, CHUNK_LEVEL)?;
+            drop(data);
             let chunk_len =
                 u32::try_from(compressed.len()).map_err(|_| other("a pack chunk is too large"))?;
             let chunk_offset = {
@@ -395,7 +408,7 @@ impl Shared {
                 offset
             };
             let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-            entries.extend(chunk.objects.into_iter().map(|(id, offset, len)| {
+            entries.extend(objects.into_iter().map(|(id, offset, len)| {
                 (
                     id,
                     Location {
@@ -491,7 +504,7 @@ impl PackWriter {
     }
 
     /// Adds an object. Adding one twice keeps the first.
-    pub fn add(&mut self, id: ObjectId, kind: ObjectKind, body: &[u8]) -> io::Result<()> {
+    pub fn add(&mut self, id: ObjectId, kind: ObjectKind, body: Vec<u8>) -> io::Result<()> {
         if body.len() >= MAX_PACKED_OBJECT {
             return Err(other("the object is too large for a pack"));
         }
@@ -503,18 +516,17 @@ impl PackWriter {
         let full = self
             .open
             .get(&tag)
-            .is_some_and(|chunk| !chunk.data.is_empty() && chunk.data.len() + needed > CHUNK_BYTES);
+            .is_some_and(|chunk| chunk.bytes > 0 && chunk.bytes + needed > CHUNK_BYTES);
         if full && let Some(chunk) = self.open.remove(&tag) {
             self.send(chunk)?;
         }
         let chunk = self.open.entry(tag).or_insert_with(|| OpenChunk {
-            data: Vec::with_capacity(CHUNK_BYTES.min(needed.max(64 << 10))),
+            tag,
             objects: Vec::new(),
+            bytes: 0,
         });
-        let offset = chunk.data.len() as u32;
-        chunk.data.push(tag);
-        chunk.data.extend_from_slice(body);
-        chunk.objects.push((id, offset, needed as u32));
+        chunk.bytes += needed;
+        chunk.objects.push((id, body));
         Ok(())
     }
 
@@ -600,7 +612,7 @@ pub(crate) fn rewrite_without(
         let object = slice(&chunk, &location)?;
         let kind = ObjectKind::from_tag(object[0])
             .ok_or_else(|| other("a packed object has an unknown kind"))?;
-        writer.add(id, kind, &object[1..])?;
+        writer.add(id, kind, object[1..].to_vec())?;
     }
     if writer.is_empty() {
         writer.discard();
@@ -628,13 +640,13 @@ mod tests {
                 ObjectKind::Blob
             };
             let id = ObjectId::hash(kind, &body);
-            writer.add(id, kind, &body).unwrap();
+            writer.add(id, kind, body.clone()).unwrap();
             objects.push((id, kind, body));
         }
         // One object larger than a chunk.
         let big = vec![7u8; CHUNK_BYTES + 10];
         let big_id = ObjectId::hash(ObjectKind::Blob, &big);
-        writer.add(big_id, ObjectKind::Blob, &big).unwrap();
+        writer.add(big_id, ObjectKind::Blob, big.clone()).unwrap();
         objects.push((big_id, ObjectKind::Blob, big));
         let index = writer.finish().unwrap();
 
@@ -688,7 +700,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut writer = PackWriter::create(dir.path(), "one").unwrap();
         let id = ObjectId::hash(ObjectKind::Blob, b"x");
-        writer.add(id, ObjectKind::Blob, b"x").unwrap();
+        writer.add(id, ObjectKind::Blob, b"x".to_vec()).unwrap();
         let index = writer.finish().unwrap();
         let mut bytes = fs::read(&index).unwrap();
         bytes.truncate(bytes.len() - 1);

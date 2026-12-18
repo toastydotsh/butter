@@ -198,7 +198,7 @@ impl Received<'_> {
         }
         if let Some(writer) = self.writer.as_mut() {
             return writer
-                .add(id, kind, &body)
+                .add(id, kind, body)
                 .map_err(io_error("writing a pack"));
         }
         self.pending_bytes += body.len();
@@ -209,7 +209,7 @@ impl Received<'_> {
                 .map_err(io_error("creating a pack"))?;
             for (id, kind, body) in self.pending.drain(..) {
                 writer
-                    .add(id, kind, &body)
+                    .add(id, kind, body)
                     .map_err(io_error("writing a pack"))?;
             }
             self.writer = Some(writer);

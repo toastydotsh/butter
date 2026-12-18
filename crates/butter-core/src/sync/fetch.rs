@@ -422,11 +422,18 @@ pub(crate) fn receive(
     // Many objects go into one local pack rather than a file each.
     let mut received = store.receive();
     let fresh = received.into_empty_store();
-    let result = pack::read(pack, &fetch_limits(budget), |entry| {
+    // What each object refers to is worked out on the threads that check
+    // it; looking those up, which needs the objects before it, is all
+    // that's left for this one.
+    let refer = |entry: &Entry| match entry {
+        Entry::Object { kind, body, .. } => {
+            references(*kind, body).map_err(|err| PackError::Invalid(err.to_string()))
+        }
+        _ => Ok(Vec::new()),
+    };
+    let result = pack::read_with(pack, &fetch_limits(budget), refer, |entry, references| {
         match entry {
             Entry::Object { id, kind, body } => {
-                let references =
-                    references(kind, &body).map_err(|err| PackError::Invalid(err.to_string()))?;
                 reference_count += references.len();
                 if reference_count > MAX_REFERENCES {
                     return Err(PackError::TooLarge(
@@ -511,15 +518,17 @@ pub(crate) fn receive(
     });
     result.map_err(|err| Error::Sync(format!("the host sent a bad pack: {err}")))?;
 
-    // Every object must be reachable from what was asked for.
+    // Every object must be reachable from what was asked for. An object
+    // refers only to ones before it, so one pass from the last to the first
+    // reaches everything.
     let mut reachable = vec![false; kinds.len()];
-    let mut pending: Vec<u32> = wants
-        .iter()
-        .filter_map(|want| numbers.get(want).copied())
-        .collect();
-    while let Some(number) = pending.pop() {
-        let at = number as usize;
-        if std::mem::replace(&mut reachable[at], true) {
+    for want in wants {
+        if let Some(number) = numbers.get(want) {
+            reachable[*number as usize] = true;
+        }
+    }
+    for at in (0..kinds.len()).rev() {
+        if !reachable[at] {
             continue;
         }
         let start = if at == 0 {
@@ -527,7 +536,9 @@ pub(crate) fn receive(
         } else {
             refs_end[at - 1] as usize
         };
-        pending.extend_from_slice(&refs[start..refs_end[at] as usize]);
+        for target in &refs[start..refs_end[at] as usize] {
+            reachable[*target as usize] = true;
+        }
     }
     for number in already_had {
         reachable[number as usize] = true;

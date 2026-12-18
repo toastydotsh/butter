@@ -264,8 +264,8 @@ enum Raw {
 }
 
 /// What the reading thread and the checkers send the caller's thread.
-enum Message {
-    Batch(u64, Result<Vec<Entry>, PackError>),
+enum Message<P> {
+    Batch(u64, Result<Vec<(Entry, P)>, PackError>),
     /// The pack ended, after this many batches.
     End(u64, Result<(), PackError>),
 }
@@ -345,6 +345,20 @@ pub fn read(
     limits: &Limits,
     mut visit: impl FnMut(Entry) -> Result<(), PackError>,
 ) -> Result<(), PackError> {
+    read_with(input, limits, |_| Ok(()), |entry, ()| visit(entry))
+}
+
+/// As [`read`], with `prepare` called on each checked entry by the checking
+/// threads, and what it returns handed to `visit` with the entry. Work on
+/// an entry that needs nothing from the entries before it belongs there,
+/// since `visit` runs on one thread.
+pub fn read_with<P: Send>(
+    input: impl Read + Send,
+    limits: &Limits,
+    prepare: impl Fn(&Entry) -> Result<P, PackError> + Sync,
+    mut visit: impl FnMut(Entry, P) -> Result<(), PackError>,
+) -> Result<(), PackError> {
+    let prepare = &prepare;
     let checkers = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(2)
@@ -352,7 +366,7 @@ pub fn read(
     std::thread::scope(|scope| {
         let (raw_sender, raw_receiver) = sync_channel::<(u64, Vec<Raw>)>(checkers * 2);
         let raw_receiver = Arc::new(Mutex::new(raw_receiver));
-        let (sender, receiver) = sync_channel::<Message>(checkers * 2);
+        let (sender, receiver) = sync_channel::<Message<P>>(checkers * 2);
         for _ in 0..checkers {
             let raw_receiver = raw_receiver.clone();
             let sender = sender.clone();
@@ -363,10 +377,13 @@ pub fn read(
                         .unwrap_or_else(|err| err.into_inner())
                         .recv();
                     let Ok((sequence, items)) = next else { break };
-                    if sender
-                        .send(Message::Batch(sequence, check_batch(items)))
-                        .is_err()
-                    {
+                    let checked = check_batch(items).and_then(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|entry| prepare(&entry).map(|prepared| (entry, prepared)))
+                            .collect()
+                    });
+                    if sender.send(Message::Batch(sequence, checked)).is_err() {
                         break;
                     }
                 }
@@ -390,14 +407,14 @@ pub fn read(
         let mut end = None;
         loop {
             while let Some(checked) = waiting.remove(&next) {
-                let entries: Vec<Entry> = checked?;
-                for entry in entries {
+                let entries: Vec<(Entry, P)> = checked?;
+                for (entry, prepared) in entries {
                     if let Entry::Object { id, .. } = &entry
                         && !seen.insert(*id)
                     {
                         return Err(invalid(format!("object {} appears twice", id.to_hex())));
                     }
-                    visit(entry)?;
+                    visit(entry, prepared)?;
                 }
                 next += 1;
             }
