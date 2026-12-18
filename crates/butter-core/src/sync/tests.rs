@@ -95,11 +95,29 @@ impl Transport for Script {
                 bytes
             }
         };
+        let mut first = self.answer(request.method, &request.url, request.headers, &body);
+        // The request's other copies are answered in turn.
+        for headers in request.also {
+            let other = self.answer(request.method, &request.url, headers, &body);
+            first.others.push(Ok(other));
+        }
+        Ok(first)
+    }
+}
+
+impl Script {
+    fn answer(
+        &self,
+        method: &'static str,
+        url: &str,
+        headers: Vec<(&'static str, String)>,
+        body: &[u8],
+    ) -> Response {
         self.requests.borrow_mut().push(Recorded {
-            method: request.method,
-            url: request.url,
-            headers: request.headers,
-            body,
+            method,
+            url: url.to_owned(),
+            headers,
+            body: body.to_vec(),
         });
         let (mut status, content_type, mut body, encoded) = self
             .answers
@@ -118,7 +136,7 @@ impl Transport for Script {
             status = 200;
             body = json!({"bookmarks": bookmarks}).to_string().into_bytes();
         }
-        Ok(Response {
+        Response {
             status,
             content_type: content_type.to_owned(),
             encoded,
@@ -128,7 +146,8 @@ impl Transport for Script {
                 .remove(&(self.requests.borrow().len() - 1))
                 .unwrap_or_default(),
             body: Box::new(io::Cursor::new(body)),
-        })
+            others: Vec::new(),
+        }
     }
 }
 
@@ -435,6 +454,182 @@ fn a_fetch_in_one_asks_once_where_the_host_serves_sync() {
     assert_eq!(sent, json!({"haves": [main.to_hex()]}));
 }
 
+/// The stripes of `answer` that request `number` of `count` gets.
+fn stripes_of(answer: &[u8], number: usize, count: usize) -> Vec<u8> {
+    answer
+        .chunks(16384)
+        .enumerate()
+        .filter(|(stripe, _)| stripe % count == number - 1)
+        .flat_map(|(_, stripe)| stripe.iter().copied())
+        .collect()
+}
+
+/// A repository whose pack is several stripes long, and the sync answer
+/// for a clone of it.
+fn striped_source(dir: &std::path::Path) -> (ObjectId, Vec<u8>) {
+    // Contents that don't compress to nothing.
+    let mut contents = String::new();
+    let mut state = 7u64;
+    while contents.len() < 120_000 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        contents.push_str(&format!("{state:x}\n"));
+    }
+    let (source, main) = repo_with_main(dir, "README", &contents);
+    let mut listed = bookmarks_json(&main);
+    listed["reviews"] = json!("0");
+    let answer = sync_answer(listed, pack_of(&source, &main));
+    assert!(answer.len() > 3 * 16384, "{} bytes", answer.len());
+    (main, answer)
+}
+
+fn stripe_header(request: &Recorded) -> Option<String> {
+    request
+        .headers
+        .iter()
+        .find(|(name, _)| *name == "Butter-Stripe")
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn a_sync_asked_for_in_stripes_is_put_back_together() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (main, answer) = striped_source(source_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let mut script = Script::default();
+    for number in 1..=3 {
+        script = script
+            .raw(
+                200,
+                "application/x-butter-sync",
+                stripes_of(&answer, number, 3),
+                false,
+            )
+            .headers(&[("butter-answer", "one")]);
+    }
+    let client = Client::new(&script, base());
+    client.set_stripes(3);
+    fetch::fetch_in_one(&mut repo, "origin", &client).unwrap();
+    assert!(repo.read_commit(&main).is_ok());
+    assert_eq!(client.striped(), Some(true));
+    let requests = script.requests.borrow();
+    let asked: Vec<_> = requests.iter().map(stripe_header).collect();
+    assert_eq!(
+        asked,
+        ["1/3", "2/3", "3/3"].map(|header| Some(header.to_owned()))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.body == requests[0].body)
+    );
+}
+
+#[test]
+fn a_host_that_ignores_stripes_is_read_from_one_connection() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (main, answer) = striped_source(source_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let mut script = Script::default();
+    for _ in 0..3 {
+        script = script.raw(200, "application/x-butter-sync", answer.clone(), false);
+    }
+    let client = Client::new(&script, base());
+    client.set_stripes(3);
+    fetch::fetch_in_one(&mut repo, "origin", &client).unwrap();
+    assert!(repo.read_commit(&main).is_ok());
+    assert_eq!(client.striped(), Some(false));
+}
+
+#[test]
+fn stripes_of_different_answers_are_asked_for_again_in_one() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (main, answer) = striped_source(source_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let mut script = Script::default();
+    for (number, name) in [(1, "one"), (2, "one"), (3, "other")] {
+        script = script
+            .raw(
+                200,
+                "application/x-butter-sync",
+                stripes_of(&answer, number, 3),
+                false,
+            )
+            .headers(&[("butter-answer", name)]);
+    }
+    let script = script.raw(200, "application/x-butter-sync", answer.clone(), false);
+    let client = Client::new(&script, base());
+    client.set_stripes(3);
+    fetch::fetch_in_one(&mut repo, "origin", &client).unwrap();
+    assert!(repo.read_commit(&main).is_ok());
+    let requests = script.requests.borrow();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(stripe_header(&requests[3]), None);
+}
+
+#[test]
+fn each_stripe_signs_in_with_a_kept_challenge_of_its_own() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (main, answer) = striped_source(source_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let other = "b3RoZXJDaGFsbGVuZ2VGb3JBU2Vjb25kQ29ubmVjdGk";
+    let mut script = Script::default();
+    for (number, next) in [(1, format!("{NEXT},{KEPT}")), (2, other.to_owned())] {
+        script = script
+            .raw(
+                200,
+                "application/x-butter-sync",
+                stripes_of(&answer, number, 2),
+                false,
+            )
+            .headers(&[
+                ("butter-answer", "one"),
+                (
+                    "butter-session",
+                    if number == 1 { "first" } else { "second" },
+                ),
+                ("butter-session-expires-in", "600"),
+                ("butter-session-user", "mohammad"),
+                ("butter-next-challenge", &next),
+                ("butter-next-challenge-expires-in", "604800"),
+            ]);
+    }
+    let script = script.json(200, bookmarks_json(&main));
+    // Two kept challenges make two connections of the three asked for.
+    let client = client_with_all_kept(&script, &[KEPT, NEXT]);
+    client.set_stripes(3);
+    fetch::fetch_in_one(&mut repo, "origin", &client).unwrap();
+    assert!(repo.read_commit(&main).is_ok());
+    client.bookmarks().unwrap();
+
+    let requests = script.requests.borrow();
+    assert_eq!(stripe_header(&requests[0]).as_deref(), Some("1/2"));
+    assert_eq!(stripe_header(&requests[1]).as_deref(), Some("2/2"));
+    let signed: Vec<String> = requests[..2]
+        .iter()
+        .map(|request| authorization(request).unwrap())
+        .collect();
+    assert!(signed.iter().all(|sent| sent.starts_with("Butter-Signed ")));
+    assert_ne!(signed[0], signed[1]);
+    // The first connection's session is the client's, and every
+    // connection's challenges are kept.
+    assert_eq!(
+        authorization(&requests[2]).as_deref(),
+        Some("Butter-Session first")
+    );
+    let kept: Vec<String> = client
+        .next_challenges()
+        .into_iter()
+        .map(|next| next.challenge)
+        .collect();
+    assert_eq!(kept, [NEXT, KEPT, other]);
+}
+
 #[test]
 fn a_host_without_sync_is_asked_for_it_once() {
     let source_dir = tempfile::tempdir().unwrap();
@@ -482,6 +677,12 @@ const NEXT: &str = "Zk1uQ3J5cHRvR3JhcGhpY2FsbHlSYW5kb21CeXRlczE";
 
 /// A client that signs in with `KEPT` on its first request.
 fn client_with_kept(script: &Script) -> Client<'_> {
+    client_with_all_kept(script, &[KEPT])
+}
+
+/// A client with `kept` to sign in with, one for each connection.
+fn client_with_all_kept<'a>(script: &'a Script, kept: &[&str]) -> Client<'a> {
+    let kept: Vec<String> = kept.iter().map(|kept| (*kept).to_owned()).collect();
     let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
     let public = key.public_key().to_openssh().unwrap();
     let mut client = Client::new(script, base());
@@ -499,7 +700,7 @@ fn client_with_kept(script: &Script) -> Client<'_> {
                 .to_pem(LineEnding::LF)
                 .unwrap())
             }),
-            KEPT,
+            &kept,
         )
         .unwrap();
     client
@@ -539,8 +740,12 @@ fn a_kept_challenge_signs_in_with_the_first_request() {
     );
     assert_eq!(client.user().as_deref(), Some("mo a"));
     assert!(client.sent_kept_challenge());
-    let next = client.next_challenge().unwrap();
-    assert_eq!((next.challenge.as_str(), next.expires_in), (NEXT, 604_800));
+    let next = client.next_challenges();
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        (next[0].challenge.as_str(), next[0].expires_in),
+        (NEXT, 604_800)
+    );
 }
 
 #[test]
@@ -568,7 +773,7 @@ fn a_refused_kept_challenge_is_followed_by_the_usual_sign_in() {
     );
     // The host gave nothing to keep, and the kept one is spent.
     assert!(client.sent_kept_challenge());
-    assert_eq!(client.next_challenge(), None);
+    assert!(client.next_challenges().is_empty());
 }
 
 #[test]
@@ -580,8 +785,9 @@ fn hints_are_kept_for_a_remote_until_its_url_changes() {
         signs_in: true,
         releases: Some("3-1797580000".to_owned()),
         reviews: Some("9-1797580001".to_owned()),
-        challenge: Some((KEPT.to_owned(), 1_900_000_000)),
+        challenges: vec![(KEPT.to_owned(), 1_900_000_000)],
         sync: Some(true),
+        stripes: Some(true),
     };
     push::remember(&repo, "origin", &hints).unwrap();
     assert_eq!(push::hints(&repo, "origin"), hints);

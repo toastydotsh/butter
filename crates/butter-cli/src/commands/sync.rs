@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use butter_core::Repo;
 use butter_core::sync::auth::NAMESPACE;
-use butter_core::sync::client::Client;
+use butter_core::sync::client::{Client, HostInfo};
 use butter_core::sync::remote::{self, BaseUrl};
 use butter_core::sync::{fetch, push};
 
@@ -151,6 +151,9 @@ pub(crate) fn connect_for_reading<'a>(
     }
 }
 
+/// On how many connections a fetch asks at once.
+const STRIPES: usize = 3;
+
 /// Fetches from `remote`, signing in only if the host asks: public
 /// repositories need no sign-in, and others answer 401.
 fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetch::Fetched> {
@@ -160,7 +163,7 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
     let hints = push::hints(repo, remote);
     let mut asked_to_sign_in = hints.signs_in;
     let signed_in = if hints.signs_in {
-        connect_with(repo, remote, https, hints.usable_challenge()).ok()
+        connect_with(repo, remote, https, &hints.usable_challenges()).ok()
     } else {
         None
     };
@@ -168,9 +171,22 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
         Some(client) => client,
         None => connect(repo, remote, https, false)?,
     };
+    // On several connections at once, unless the host was found not to
+    // answer in stripes: a new connection starts slowly.
+    if hints.stripes != Some(false) {
+        client.set_stripes(STRIPES);
+    }
+    // A first fetch from a repository anyone can read, such as a clone,
+    // lists the releases while the pack downloads.
+    if !hints.signs_in && hints.releases.is_none() {
+        list_releases_meanwhile(&client, https);
+    }
     let fetched = match fetch::fetch_in_one(repo, remote, &client) {
         Err(butter_core::Error::Host { status: 401, .. }) => {
             client = connect(repo, remote, https, true)?;
+            if hints.stripes != Some(false) {
+                client.set_stripes(STRIPES);
+            }
             asked_to_sign_in = true;
             fetch::fetch_in_one(repo, remote, &client)?
         }
@@ -378,7 +394,7 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     drop(opening);
     let https = https_for(&repo, &args.remote)?;
     let mut hints = push::hints(&repo, &args.remote);
-    let client = connect_with(&repo, &args.remote, &https, hints.usable_challenge())?;
+    let client = connect_with(&repo, &args.remote, &https, &hints.usable_challenges())?;
     // Asked on another thread while this one works out what to send, on a
     // connection the push then uses.
     let asking = {
@@ -477,6 +493,40 @@ fn push_bookmarks(repo: &mut Repo, client: &Client, args: &PushArgs) -> Result<(
     Ok(())
 }
 
+/// Asks the host about itself and for its releases on another thread, and
+/// has `client` wait for those answers when it wants them.
+fn list_releases_meanwhile(client: &Client, https: &Https) {
+    type Answers = (Option<HostInfo>, Option<Vec<String>>);
+    let (https, base) = (https.clone(), client.base.clone());
+    let asking = std::thread::spawn(move || -> Answers {
+        let client = Client::new(&https, base);
+        let Ok(info) = client.info() else {
+            return (None, None);
+        };
+        let releases = if info.supports("releases") {
+            client.releases().ok()
+        } else {
+            None
+        };
+        (Some(info), releases)
+    });
+    let asking = std::rc::Rc::new(std::cell::RefCell::new(Some(asking)));
+    let answers = std::rc::Rc::new(std::cell::OnceCell::<Answers>::new());
+    let wait = move || -> Answers {
+        answers
+            .get_or_init(|| {
+                let asking = asking.borrow_mut().take();
+                asking
+                    .and_then(|asking| asking.join().ok())
+                    .unwrap_or((None, None))
+            })
+            .clone()
+    };
+    let wait_for_info = wait.clone();
+    client.info_from(Box::new(move || wait_for_info().0));
+    client.releases_from(Box::new(move || wait().1));
+}
+
 /// The HTTPS client for `remote`'s URL.
 pub(crate) fn https_for(repo: &Repo, remote: &str) -> Result<Https> {
     let config = remote::get(repo, remote)?;
@@ -491,7 +541,7 @@ pub(crate) fn connect<'a>(
     sign_in: bool,
 ) -> Result<Client<'a>> {
     if sign_in {
-        return connect_with(repo, name, https, None);
+        return connect_with(repo, name, https, &[]);
     }
     let config = remote::get(repo, name)?;
     Ok(Client::new(https, BaseUrl::parse(&config.url)?))
@@ -505,7 +555,7 @@ pub(crate) fn connect_with<'a>(
     repo: &Repo,
     name: &str,
     https: &'a Https,
-    kept: Option<&str>,
+    kept: &[String],
 ) -> Result<Client<'a>> {
     let config = remote::get(repo, name)?;
     let base = BaseUrl::parse(&config.url)?;
@@ -515,7 +565,7 @@ pub(crate) fn connect_with<'a>(
     let origin = client.base.origin.clone();
     // A kept challenge the host refuses is followed by the usual sign-in,
     // so two signatures can start a command.
-    let starting = std::cell::Cell::new(if kept.is_some() { 2u8 } else { 1 });
+    let starting = std::cell::Cell::new(kept.len() as u8 + 1);
     let sign: butter_core::sync::client::SignIn = Box::new(move |statement| {
         // Later calls sign in again mid-command, which may ask for a touch
         // or a passphrase; say why.
@@ -530,9 +580,6 @@ pub(crate) fn connect_with<'a>(
             .sign(NAMESPACE, statement)
             .map_err(|err| butter_core::Error::Sync(format!("{err:#}")))
     });
-    match kept {
-        Some(challenge) => client.sign_in_with_kept(&public, sign, challenge)?,
-        None => client.keep_signed_in(&public, sign)?,
-    }
+    client.sign_in_with_kept(&public, sign, kept)?;
     Ok(client)
 }

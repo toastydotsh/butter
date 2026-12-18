@@ -52,14 +52,50 @@ impl Https {
 
 impl Transport for Https {
     fn send(&self, request: Request) -> io::Result<Response> {
+        if request.also.is_empty() {
+            return self.send_one(request.method, &request.url, &request.headers, request.body);
+        }
+        // The copies go out at once, each on a thread and a connection of
+        // its own, while this thread sends the first.
+        let copy_body = |body: &Body| match body {
+            Body::Empty => Ok(Body::Empty),
+            Body::Bytes(bytes) => Ok(Body::Bytes(bytes.clone())),
+            Body::Reader(_) => Err(io::Error::other("a streamed request has no copies")),
+        };
+        let mut copies = Vec::new();
+        for headers in request.also {
+            let (https, url, body) = (self.clone(), request.url.clone(), copy_body(&request.body)?);
+            copies.push(std::thread::spawn(move || {
+                https.send_one(request.method, &url, &headers, body)
+            }));
+        }
+        let mut first =
+            self.send_one(request.method, &request.url, &request.headers, request.body)?;
+        first.others = copies
+            .into_iter()
+            .map(|copy| {
+                copy.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("a request's thread stopped")))
+            })
+            .collect();
+        Ok(first)
+    }
+}
+
+impl Https {
+    fn send_one(
+        &self,
+        method: &'static str,
+        url: &str,
+        headers: &[(&'static str, String)],
+        body: Body,
+    ) -> io::Result<Response> {
         let to_io = |err: ureq::Error| io::Error::other(err.to_string());
-        let mut builder = ureq::http::Request::builder()
-            .method(request.method)
-            .uri(&request.url);
-        for (name, value) in &request.headers {
+        let mut builder = ureq::http::Request::builder().method(method).uri(url);
+        for (name, value) in headers {
             builder = builder.header(*name, value);
         }
-        let response = match request.body {
+        let response = match body {
             Body::Empty => {
                 let request = builder.body(()).map_err(io::Error::other)?;
                 self.agent.run(request).map_err(to_io)?
@@ -107,6 +143,7 @@ impl Transport for Https {
             encoded,
             headers,
             body: Box::new(MinRate::receiving(response.into_body().into_reader())),
+            others: Vec::new(),
         })
     }
 }

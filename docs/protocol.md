@@ -148,7 +148,7 @@ for every repository path, existing or not.
 One more field is optional:
 
 ```json
-{"features": ["releases", "large-files", "sync"]}
+{"features": ["releases", "large-files", "sync", "stripes"]}
 ```
 
 `features` lists the optional parts of this protocol the host supports,
@@ -329,6 +329,16 @@ Butter-Next-Challenge-Expires-In: 604800
 `0x21`-`0x7E`, and `%`. The last two headers are optional, as
 `next_challenge` is. A host rate-limits signed requests as it does
 `auth/session`.
+
+A host MAY give more than one challenge to keep, for a client that signs in
+on several connections at once, as with [stripes](#stripes): up to 8, all
+good for the same time. `Butter-Next-Challenge` then holds them separated
+by commas, and a session's response lists them all in `next_challenges`,
+with the first also in `next_challenge`:
+
+```json
+{"next_challenge": "Zk1u...", "next_challenges": ["Zk1u...", "b3Ro..."], "next_expires_in": 604800}
+```
 
 A client with a kept challenge MAY send its first request this way, and
 uses the session from the response's headers for the rest of the command.
@@ -583,6 +593,42 @@ listed, such as when it clones: a host without it answers 404 `not_found`,
 as it does for any path it doesn't serve, and the client then gets the
 bookmarks and fetches. A missing repository answers the same, which the
 bookmarks request then reports.
+
+### Stripes
+
+Optional, and for speed: a new connection starts slowly, so an answer of a
+few hundred kilobytes takes several round trips to arrive on one, and fewer
+on several. A host that serves this lists `stripes` in `info`'s `features`.
+
+A client MAY send one `sync` or `fetch` request on up to 8 connections at
+once, the same on each but for a header:
+
+```text
+Butter-Stripe: 1/3
+```
+
+That is this request's number, from 1, and how many there are, at most 8.
+The whole answer is what the host would send without the header. Its bytes
+are cut into stripes of 16,384, the last one shorter, numbered from 0, and
+request `k` of `n` is answered with `200` and, one after another, every
+stripe whose number leaves `k - 1` when divided by `n`. Each response has a
+header naming the whole answer, 1 to 64 printable ASCII bytes without
+spaces:
+
+```text
+Butter-Answer: 9f2c41d07b6e8a35
+```
+
+Responses that name the same answer hold stripes of the same bytes. Each
+request is authorized on its own, as any request is.
+
+A client checks that every response is a `200` naming the same answer, and
+reads the stripes in order. If the names differ, as when a push landed
+between the requests, it asks again on one connection without the header. A
+host that doesn't serve stripes ignores the header and answers each request
+in whole, with no `Butter-Answer`: the client then reads one response and
+drops the others. As with `sync`, a client MAY try this without having seen
+the feature listed.
 
 ### What a client does with fetched bookmarks
 

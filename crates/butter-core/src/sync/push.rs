@@ -84,12 +84,14 @@ struct SyncState {
     /// What the host said its reviews were when this repository last had
     /// every review of the commits it had fetched.
     reviews: Option<String>,
-    /// A challenge the host gave to sign in with next time, and when it
-    /// stops being good, in seconds since the Unix epoch. Not a secret:
-    /// it's worth nothing without a signature by the key.
-    challenge: Option<(String, u64)>,
+    /// Challenges the host gave to sign in with next time, and when each
+    /// stops being good, in seconds since the Unix epoch. Not secrets:
+    /// they're worth nothing without a signature by the key.
+    challenges: Vec<(String, u64)>,
     /// Whether the host serves the protocol's `sync`, once it's known.
     sync: Option<bool>,
+    /// Whether it answers in stripes, once it's known.
+    stripes: Option<bool>,
 }
 
 /// What a remote's last fetch learned that saves the next one a request.
@@ -103,27 +105,42 @@ pub struct Hints {
     /// What the host said its reviews were when this repository last had
     /// every review of the commits it had fetched.
     pub reviews: Option<String>,
-    /// A challenge the host gave to sign in with next time, and when it
+    /// Challenges the host gave to sign in with next time, and when each
     /// stops being good, in seconds since the Unix epoch.
-    pub challenge: Option<(String, u64)>,
+    pub challenges: Vec<(String, u64)>,
     /// Whether the host serves the protocol's `sync`, once it's known.
     pub sync: Option<bool>,
+    /// Whether it answers in stripes, once it's known.
+    pub stripes: Option<bool>,
 }
 
 impl Hints {
-    /// The kept challenge, if it's good for at least another minute.
-    pub fn usable_challenge(&self) -> Option<&str> {
-        let (challenge, until) = self.challenge.as_ref()?;
-        (unix_now() + 60 < *until).then_some(challenge.as_str())
+    /// The kept challenges that are good for at least another minute.
+    pub fn usable_challenges(&self) -> Vec<String> {
+        let soon = unix_now() + 60;
+        self.challenges
+            .iter()
+            .filter(|(_, until)| soon < *until)
+            .map(|(challenge, _)| challenge.clone())
+            .collect()
     }
 
-    /// Takes in what `client` learned about signing in: the challenge it
-    /// was given for next time, in place of one it used up.
+    /// Takes in what `client` learned about signing in and about stripes:
+    /// the challenges it was given for next time, in place of the kept
+    /// ones, any of which it may have used up.
     pub fn note_sign_in(&mut self, client: &Client) {
-        if let Some(next) = client.next_challenge() {
-            self.challenge = Some((next.challenge, unix_now() + next.expires_in));
+        let next = client.next_challenges();
+        if !next.is_empty() {
+            let now = unix_now();
+            self.challenges = next
+                .into_iter()
+                .map(|next| (next.challenge, now + next.expires_in))
+                .collect();
         } else if client.sent_kept_challenge() {
-            self.challenge = None;
+            self.challenges.clear();
+        }
+        if client.striped().is_some() {
+            self.stripes = client.striped();
         }
     }
 }
@@ -149,8 +166,9 @@ pub fn hints(repo: &Repo, remote: &str) -> Hints {
             signs_in: state.signs_in,
             releases: state.releases,
             reviews: state.reviews,
-            challenge: state.challenge,
+            challenges: state.challenges,
             sync: state.sync,
+            stripes: state.stripes,
         },
         Err(_) => Hints::default(),
     }
@@ -168,8 +186,9 @@ pub fn remember(repo: &Repo, remote: &str, hints: &Hints) -> Result<()> {
         state.signs_in = hints.signs_in;
         state.releases = hints.releases.clone();
         state.reviews = hints.reviews.clone();
-        state.challenge = hints.challenge.clone();
+        state.challenges = hints.challenges.clone();
         state.sync = hints.sync;
+        state.stripes = hints.stripes;
     })
 }
 

@@ -39,19 +39,30 @@ pub struct Client<'a> {
     expires: Cell<Option<Instant>>,
     /// When the client last signed in again.
     renewed: Cell<Option<Instant>>,
-    /// A challenge kept from an earlier command, to sign in with on the
-    /// first request.
-    kept: RefCell<Option<String>>,
-    /// Whether this command sent the kept challenge.
+    /// Challenges kept from an earlier command, to sign in with on the
+    /// first request, or on each connection of a striped one.
+    kept: RefCell<Vec<String>>,
+    /// Whether this command sent a kept challenge.
     sent_kept: Cell<bool>,
-    /// The challenge the host gave to keep for the next command.
-    next: RefCell<Option<KeptChallenge>>,
+    /// The challenges the host gave to keep for the next command.
+    next: RefCell<Vec<KeptChallenge>>,
+    /// On how many connections to ask for a sync or a fetch at once, as
+    /// the protocol's stripes: 1 for the usual one.
+    stripes: Cell<usize>,
+    /// Whether the host answered in stripes when asked to, once it was.
+    striped: Cell<Option<bool>>,
     /// What the host said about itself, once asked.
     info: RefCell<Option<HostInfo>>,
     /// Someone already asking the host about itself, to wait for instead
     /// of asking again.
     info_asked: RefCell<Option<InfoAsked<'a>>>,
+    /// Someone already listing the host's releases, likewise.
+    releases_asked: RefCell<Option<ReleasesAsked<'a>>>,
 }
+
+/// Waits for the host's release records listed elsewhere, as
+/// [`InfoAsked`] does for `info`.
+pub type ReleasesAsked<'a> = Box<dyn FnOnce() -> Option<Vec<String>> + 'a>;
 
 /// Waits for an answer to `info` asked elsewhere, such as on another
 /// thread while a command starts. `None` means it has none to give.
@@ -68,6 +79,14 @@ pub struct KeptChallenge {
 /// The largest push pack sent from memory rather than streamed: 1 MiB.
 const SMALL_PUSH_BYTES: u64 = 1 << 20;
 
+/// The most connections a request is striped over, and the most
+/// challenges kept, which the protocol puts at 8 each.
+const MAX_STRIPES: usize = 8;
+const MAX_KEPT: usize = 8;
+
+/// How many bytes of an answer one stripe holds.
+const STRIPE_BYTES: usize = 16384;
+
 /// The longest a kept challenge is trusted to stay good: 30 days.
 const MAX_KEPT_SECS: u64 = 30 * 24 * 3600;
 
@@ -82,6 +101,35 @@ fn is_challenge(challenge: &str) -> bool {
 /// Whether `token` can be a session token.
 fn is_token(token: &str) -> bool {
     !token.is_empty() && token.len() <= 512 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The stripes of one answer, each connection's in turn, read as the
+/// answer.
+struct Stripes {
+    parts: Vec<Box<dyn Read + Send>>,
+    /// The connection the stripe being read is on, and how much of that
+    /// stripe is left.
+    at: usize,
+    left: usize,
+    ended: bool,
+}
+
+impl Read for Stripes {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.ended || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            self.at = (self.at + 1) % self.parts.len();
+            self.left = STRIPE_BYTES;
+        }
+        let most = buf.len().min(self.left);
+        let read = self.parts[self.at].read(&mut buf[..most])?;
+        // The answer ends where the stripe that's due has nothing more.
+        self.ended = read == 0;
+        self.left -= read;
+        Ok(read)
+    }
 }
 
 /// Unpadded base64url.
@@ -245,6 +293,8 @@ struct Session {
     #[serde(default)]
     next_challenge: Option<String>,
     #[serde(default)]
+    next_challenges: Vec<String>,
+    #[serde(default)]
     next_expires_in: Option<u64>,
 }
 
@@ -316,12 +366,21 @@ impl<'a> Client<'a> {
             renew: None,
             expires: Cell::new(None),
             renewed: Cell::new(None),
-            kept: RefCell::new(None),
+            kept: RefCell::new(Vec::new()),
             sent_kept: Cell::new(false),
-            next: RefCell::new(None),
+            next: RefCell::new(Vec::new()),
+            stripes: Cell::new(1),
+            striped: Cell::new(None),
             info: RefCell::new(None),
             info_asked: RefCell::new(None),
+            releases_asked: RefCell::new(None),
         }
+    }
+
+    /// Has [`Client::releases`] wait for `asked`, once, rather than ask the
+    /// host.
+    pub fn releases_from(&self, asked: ReleasesAsked<'a>) {
+        self.releases_asked.replace(Some(asked));
     }
 
     /// Has [`Client::info`] wait for `asked` rather than ask the host.
@@ -357,21 +416,89 @@ impl<'a> Client<'a> {
         self.sent_kept.get()
     }
 
-    /// The challenge the host gave to keep for the next command, if any.
-    pub fn next_challenge(&self) -> Option<KeptChallenge> {
+    /// The challenges the host gave to keep for the next command.
+    pub fn next_challenges(&self) -> Vec<KeptChallenge> {
         self.next.borrow().clone()
     }
 
-    /// Keeps a host's challenge for the next command, if it's one.
-    fn keep_next(&self, challenge: Option<String>, expires_in: Option<u64>) {
-        if let (Some(challenge), Some(expires_in)) = (challenge, expires_in)
-            && is_challenge(&challenge)
-        {
-            self.next.replace(Some(KeptChallenge {
-                challenge,
-                expires_in: expires_in.min(MAX_KEPT_SECS),
-            }));
+    /// Asks for syncs and fetches on `count` connections at once, as the
+    /// protocol's stripes, where there's a way to sign in on each.
+    pub fn set_stripes(&self, count: usize) {
+        self.stripes.set(count.clamp(1, MAX_STRIPES));
+    }
+
+    /// Whether the host answered in stripes when asked to, if it was asked.
+    pub fn striped(&self) -> Option<bool> {
+        self.striped.get()
+    }
+
+    /// Keeps the challenges a host gave for the next command.
+    fn keep_next(&self, challenges: impl IntoIterator<Item = String>, expires_in: Option<u64>) {
+        let Some(expires_in) = expires_in else {
+            return;
+        };
+        let mut next = self.next.borrow_mut();
+        for challenge in challenges {
+            let known = next.iter().any(|kept| kept.challenge == challenge);
+            if is_challenge(&challenge) && !known && next.len() < MAX_KEPT {
+                next.push(KeptChallenge {
+                    challenge,
+                    expires_in: expires_in.min(MAX_KEPT_SECS),
+                });
+            }
         }
+    }
+
+    /// The `Authorization` header that signs in with `challenge`, or
+    /// `None` without a key to sign with.
+    fn signed(&self, challenge: String) -> Result<Option<String>> {
+        let Some((key, sign)) = &self.renew else {
+            return Ok(None);
+        };
+        let (key_line, fingerprint) = key_line(key)?;
+        let statement = Statement {
+            origin: self.base.origin.clone(),
+            repository: self.base.path.clone(),
+            challenge,
+            key: fingerprint,
+            time: crate::repo::now().millis,
+        }
+        .encode();
+        let signature = sign(&statement)?;
+        let signed = json!({"key": key_line, "statement": statement, "signature": signature});
+        self.sent_kept.set(true);
+        Ok(Some(format!(
+            "Butter-Signed {}",
+            base64url(signed.to_string().as_bytes())
+        )))
+    }
+
+    /// Takes what a response to a signed request says about the session it
+    /// started, which becomes this client's if `start` is set, and the
+    /// challenges to keep. `false` if it started none.
+    fn take_session(&self, response: &Response, start: bool) -> Result<bool> {
+        let header = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|(found, _)| found == name)
+                .map(|(_, value)| value.clone())
+        };
+        let number = |name: &str| header(name).and_then(|value| value.parse::<u64>().ok());
+        let user = header("butter-session-user").and_then(|user| percent_decode(&user));
+        let (Some(token), Some(user)) = (header("butter-session"), user) else {
+            return Ok(false);
+        };
+        if start {
+            self.start_session(token, user, number("butter-session-expires-in"))?;
+            self.renewed.set(Some(Instant::now()));
+        }
+        let given = header("butter-next-challenge").unwrap_or_default();
+        self.keep_next(
+            given.split(',').map(str::to_owned),
+            number("butter-next-challenge-expires-in"),
+        );
+        Ok(true)
     }
 
     /// Starts the session a host said it started, checking it as one from
@@ -408,23 +535,10 @@ impl<'a> Client<'a> {
         body: Body,
         challenge: String,
     ) -> Result<Option<Response>> {
-        let Some((key, sign)) = &self.renew else {
+        let has_body = !matches!(body, Body::Empty);
+        let Some(header) = self.signed(challenge)? else {
             return Ok(None);
         };
-        let has_body = !matches!(body, Body::Empty);
-        let (key_line, fingerprint) = key_line(key)?;
-        let statement = Statement {
-            origin: self.base.origin.clone(),
-            repository: self.base.path.clone(),
-            challenge,
-            key: fingerprint,
-            time: crate::repo::now().millis,
-        }
-        .encode();
-        let signature = sign(&statement)?;
-        let signed = json!({"key": key_line, "statement": statement, "signature": signature});
-        let header = format!("Butter-Signed {}", base64url(signed.to_string().as_bytes()));
-        self.sent_kept.set(true);
         let response = match self.send_with(method, path, content_type, body, Some(header)) {
             Err(Error::Host { status: 401, .. }) => return Ok(None),
             // A host that refuses the sign-in may close the connection
@@ -432,29 +546,10 @@ impl<'a> Client<'a> {
             Err(Error::Sync(_)) if has_body => return Ok(None),
             other => other?,
         };
-        let header = |name: &str| {
-            response
-                .headers
-                .iter()
-                .find(|(found, _)| found == name)
-                .map(|(_, value)| value.clone())
-        };
-        let number = |name: &str| header(name).and_then(|value| value.parse::<u64>().ok());
-        let user = header("butter-session-user").and_then(|user| percent_decode(&user));
-        match (header("butter-session"), user) {
-            (Some(token), Some(user)) => {
-                self.start_session(token, user, number("butter-session-expires-in"))?;
-                self.renewed.set(Some(Instant::now()));
-                self.keep_next(
-                    header("butter-next-challenge"),
-                    number("butter-next-challenge-expires-in"),
-                );
-            }
-            // A host that answered without signing in, such as one that
-            // serves a public repository to anyone.
-            _ => {
-                self.renew()?;
-            }
+        // A host that answered without signing in, such as one that serves
+        // a public repository to anyone, is signed in to the usual way.
+        if !self.take_session(&response, true)? {
+            self.renew()?;
         }
         Ok(Some(response))
     }
@@ -473,10 +568,10 @@ impl<'a> Client<'a> {
         // The first request of a command with a kept challenge signs in.
         // `info` needs no session, so a host doesn't start one for it.
         let open = auth || path == "/butter/v1/info";
-        let kept = if open || self.is_signed_in() {
+        let kept = if open || self.is_signed_in() || self.kept.borrow().is_empty() {
             None
         } else {
-            self.kept.take()
+            Some(self.kept.borrow_mut().remove(0))
         };
         let first = match kept {
             Some(_) if matches!(first, Body::Reader(_)) => {
@@ -550,8 +645,151 @@ impl<'a> Client<'a> {
                 url: self.base.endpoint(path),
                 headers,
                 body,
+                also: Vec::new(),
             })
             .map_err(|err| Error::Sync(format!("can't reach {}: {err}", self.base.url)))?;
+        self.checked(path, response)
+    }
+
+    /// Sends a sync or a fetch, on several connections at once where the
+    /// client was asked to and can: the same request on each, for stripes
+    /// of one answer, which come back put together as one response. Where
+    /// it can't, or the host's answers don't fit together, it sends the
+    /// request the usual way.
+    fn send_striped(&self, path: &str, body: &[u8]) -> Result<Response> {
+        let plain = || {
+            self.send("POST", path, "application/json", &|| {
+                Ok(Body::Bytes(body.to_vec()))
+            })
+        };
+        // How each connection is authorized: with the session, with a kept
+        // challenge each, or, where no key was given, not at all.
+        let wanted = self.stripes.get();
+        let session = self
+            .token
+            .borrow()
+            .as_ref()
+            .map(|token| format!("Butter-Session {token}"));
+        let mut signing_in = false;
+        let authorizations: Vec<Option<String>> = match (session, &self.renew) {
+            (Some(session), _) => vec![Some(session); wanted],
+            (None, None) => vec![None; wanted],
+            (None, Some(_)) => {
+                let count = self.kept.borrow().len().min(wanted);
+                if count < 2 {
+                    return plain();
+                }
+                signing_in = true;
+                let kept: Vec<String> = self.kept.borrow_mut().drain(..count).collect();
+                let mut signed = Vec::new();
+                for challenge in kept {
+                    signed.push(self.signed(challenge)?);
+                }
+                signed
+            }
+        };
+        let count = authorizations.len();
+        if count < 2 {
+            return plain();
+        }
+        let headers_of = |number: usize, authorization: &Option<String>| {
+            let mut headers = vec![
+                (
+                    "Accept",
+                    "application/json, application/x-butter-pack, application/octet-stream"
+                        .to_owned(),
+                ),
+                ("Content-Type", "application/json".to_owned()),
+                ("Butter-Stripe", format!("{number}/{count}")),
+            ];
+            if let Some(authorization) = authorization {
+                headers.push(("Authorization", authorization.clone()));
+            }
+            headers
+        };
+        let sent = self.transport.send(Request {
+            method: "POST",
+            url: self.base.endpoint(path),
+            headers: headers_of(1, &authorizations[0]),
+            body: Body::Bytes(body.to_vec()),
+            also: authorizations[1..]
+                .iter()
+                .enumerate()
+                .map(|(index, authorization)| headers_of(index + 2, authorization))
+                .collect(),
+        });
+        let Ok(mut first) = sent else {
+            return plain();
+        };
+        let others = std::mem::take(&mut first.others);
+        // A refused sign-in is followed by the usual one, as for any
+        // request; any other refusal is the request's answer.
+        let first = match self.checked(path, first) {
+            Err(Error::Host { status: 401, .. }) if signing_in => {
+                self.renew()?;
+                return plain();
+            }
+            other => other?,
+        };
+        if signing_in && !self.take_session(&first, true)? {
+            self.renew()?;
+        }
+        let name_of = |response: &Response| {
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "butter-answer")
+                .map(|(_, value)| value.clone())
+        };
+        let Some(name) = name_of(&first) else {
+            // The host doesn't serve stripes: this is the whole answer.
+            self.striped.set(Some(false));
+            return Ok(first);
+        };
+        self.striped.set(Some(true));
+        let mut parts = Vec::new();
+        for other in others {
+            let Ok(other) = other
+                .map_err(|_| ())
+                .and_then(|other| self.checked(path, other).map_err(|_| ()))
+            else {
+                return plain();
+            };
+            if signing_in {
+                self.take_session(&other, false)?;
+            }
+            if name_of(&other).as_deref() != Some(name.as_str()) {
+                // Such as a push that landed between the requests.
+                return plain();
+            }
+            parts.push(other.body);
+        }
+        let Response {
+            status,
+            content_type,
+            encoded,
+            headers,
+            body,
+            ..
+        } = first;
+        parts.insert(0, body);
+        Ok(Response {
+            status,
+            content_type,
+            encoded,
+            headers,
+            body: Box::new(Stripes {
+                parts,
+                at: 0,
+                left: STRIPE_BYTES,
+                ended: false,
+            }),
+            others: Vec::new(),
+        })
+    }
+
+    /// A response that's a `200` as the protocol has them, or why not.
+    fn checked(&self, path: &str, response: Response) -> Result<Response> {
         if response.encoded {
             return Err(Error::Sync(
                 "the host compressed its response, which the protocol forbids".to_owned(),
@@ -678,9 +916,7 @@ impl<'a> Client<'a> {
             "haves": haves.iter().map(ObjectId::to_hex).collect::<Vec<_>>(),
         });
         let body = body.to_string().into_bytes();
-        let sent = self.send("POST", "/butter/v1/sync", "application/json", &|| {
-            Ok(Body::Bytes(body.clone()))
-        });
+        let sent = self.send_striped("/butter/v1/sync", &body);
         let mut response = match sent {
             Err(Error::Host { status: 404, .. }) => return Ok(None),
             other => other?,
@@ -733,14 +969,20 @@ impl<'a> Client<'a> {
         &mut self,
         key: &str,
         sign: SignIn<'a>,
-        challenge: &str,
+        challenges: &[String],
     ) -> Result<()> {
-        if !is_challenge(challenge) {
+        let kept: Vec<String> = challenges
+            .iter()
+            .filter(|challenge| is_challenge(challenge))
+            .take(MAX_KEPT)
+            .cloned()
+            .collect();
+        if kept.is_empty() {
             return self.keep_signed_in(key, sign);
         }
         key_line(key)?;
         self.renew = Some((key.to_owned(), sign));
-        self.kept.replace(Some(challenge.to_owned()));
+        self.kept.replace(kept);
         Ok(())
     }
 
@@ -772,7 +1014,11 @@ impl<'a> Client<'a> {
             Some(json!({"key": key_line, "statement": statement, "signature": signature})),
         )?;
         self.start_session(session.token, session.user, session.expires_in)?;
-        self.keep_next(session.next_challenge, session.next_expires_in);
+        let given = session
+            .next_challenge
+            .into_iter()
+            .chain(session.next_challenges);
+        self.keep_next(given, session.next_expires_in);
         Ok(())
     }
 
@@ -850,6 +1096,9 @@ impl<'a> Client<'a> {
         struct Releases {
             releases: Vec<String>,
         }
+        if let Some(listed) = self.releases_asked.take().and_then(|asked| asked()) {
+            return Ok(listed);
+        }
         let listed: Releases = self.json("GET", "/butter/v1/releases", None)?;
         if listed.releases.len() > crate::release::MAX_RELEASES {
             return Err(Error::Sync("the host lists too many releases".to_owned()));
@@ -880,9 +1129,7 @@ impl<'a> Client<'a> {
             "reviews_for": reviews_for,
         });
         let body = body.to_string().into_bytes();
-        let response = self.send("POST", "/butter/v1/fetch", "application/json", &|| {
-            Ok(Body::Bytes(body.clone()))
-        })?;
+        let response = self.send_striped("/butter/v1/fetch", &body)?;
         if response.content_type != "application/x-butter-pack" {
             return Err(Error::Sync(format!(
                 "the host answered a fetch with {:?}, not a pack",

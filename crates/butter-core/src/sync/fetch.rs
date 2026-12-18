@@ -87,9 +87,23 @@ pub fn fetch_in_one(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fe
 
 fn fetch_how(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) -> Result<Fetched> {
     // Whatever goes wrong, nothing staged from this fetch is kept.
-    repo.while_unlocked(|repo| {
-        fetch_staged(repo, remote, client, in_one).inspect_err(|_| repo.store().discard_staged())
-    })
+    let attempt = |repo: &mut Repo| {
+        repo.while_unlocked(|repo| {
+            fetch_staged(repo, remote, client, in_one)
+                .inspect_err(|_| repo.store().discard_staged())
+        })
+    };
+    match attempt(repo) {
+        // Stripes that didn't make one pack, as when a host built them
+        // from different packs under one name, are asked for again whole.
+        Err(Error::Sync(message))
+            if client.striped() == Some(true) && message.contains("bad pack") =>
+        {
+            client.set_stripes(1);
+            attempt(repo)
+        }
+        other => other,
+    }
 }
 
 fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client, in_one: bool) -> Result<Fetched> {

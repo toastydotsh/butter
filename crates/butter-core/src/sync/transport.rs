@@ -11,6 +11,11 @@ pub struct Request {
     /// Header names and values, such as `("Content-Type", "application/json")`.
     pub headers: Vec<(&'static str, String)>,
     pub body: Body,
+    /// Other copies of this request to send at once, each on a connection
+    /// of its own, as the protocol's stripes are asked for: the headers of
+    /// each copy, in place of `headers`. Only for a body that isn't
+    /// streamed.
+    pub also: Vec<Vec<(&'static str, String)>>,
 }
 
 /// A request body.
@@ -33,6 +38,8 @@ pub struct Response {
     /// `server-timing`, with lowercase names.
     pub headers: Vec<(String, String)>,
     pub body: Box<dyn Read + Send>,
+    /// The answers to the request's other copies, in their order.
+    pub others: Vec<io::Result<Response>>,
 }
 
 pub trait Transport {
