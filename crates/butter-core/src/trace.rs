@@ -30,6 +30,17 @@ pub fn span(name: &'static str) -> Span {
     }
 }
 
+/// Prints what a host said about its own timing for a request, if tracing
+/// is on.
+pub fn note(what: &str, said: &str) {
+    if let Some(start) = start() {
+        eprintln!(
+            "butter trace {:>8.3}s  host, {what}: {said}",
+            start.elapsed().as_secs_f64()
+        );
+    }
+}
+
 impl Drop for Span {
     fn drop(&mut self) {
         if let (Some(began), Some(start)) = (self.began, start()) {

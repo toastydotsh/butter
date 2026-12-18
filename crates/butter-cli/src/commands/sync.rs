@@ -143,6 +143,7 @@ pub(crate) fn connect_for_reading<'a>(
     if push::hints(repo, remote).signs_in {
         return connect(repo, remote, https, true);
     }
+    // Callers don't keep a new challenge, so the kept one isn't spent here.
     let client = connect(repo, remote, https, false)?;
     match client.bookmarks() {
         Err(butter_core::Error::Host { status: 401, .. }) => connect(repo, remote, https, true),
@@ -159,7 +160,7 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
     let hints = push::hints(repo, remote);
     let mut asked_to_sign_in = hints.signs_in;
     let signed_in = if hints.signs_in {
-        connect(repo, remote, https, true).ok()
+        connect_with(repo, remote, https, hints.usable_challenge()).ok()
     } else {
         None
     };
@@ -181,6 +182,7 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
     // Read again: the fetch keeps what it learned about reviews there.
     let mut hints = push::hints(repo, remote);
     hints.signs_in = asked_to_sign_in;
+    hints.note_sign_in(&client);
     let unchanged = fetched.releases_state.is_some() && fetched.releases_state == hints.releases;
     let releases = if unchanged {
         None
@@ -373,12 +375,18 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     let mut repo = ui::open_repo_to_read(global)?;
     drop(opening);
     let https = https_for(&repo, &args.remote)?;
-    let signing = butter_core::trace::span("push: sign in");
-    let client = connect(&repo, &args.remote, &https, true)?;
-    drop(signing);
-    if !args.bookmarks.is_empty() {
-        push_bookmarks(&mut repo, &client, &args)?;
-    }
+    let mut hints = push::hints(&repo, &args.remote);
+    let client = connect_with(&repo, &args.remote, &https, hints.usable_challenge())?;
+    let pushed = if args.bookmarks.is_empty() {
+        Ok(())
+    } else {
+        push_bookmarks(&mut repo, &client, &args)
+    };
+    // Whether or not the push worked, the kept challenge is spent.
+    hints.note_sign_in(&client);
+    hints.signs_in = true;
+    let _ = push::remember(&repo, &args.remote, &hints);
+    pushed?;
     if !args.releases.is_empty() {
         butter_core::sync::releases::push(&repo, &args.remote, &client, &args.releases)?;
         for name in &args.releases {
@@ -465,30 +473,49 @@ pub(crate) fn connect<'a>(
     https: &'a Https,
     sign_in: bool,
 ) -> Result<Client<'a>> {
+    if sign_in {
+        return connect_with(repo, name, https, None);
+    }
+    let config = remote::get(repo, name)?;
+    Ok(Client::new(https, BaseUrl::parse(&config.url)?))
+}
+
+/// A signed-in client for `remote`. With `kept`, a challenge the host gave
+/// an earlier command, it signs in with its first request instead of
+/// before it. The caller then keeps what [`push::Hints::note_sign_in`]
+/// learns, or the next command finds a spent challenge.
+pub(crate) fn connect_with<'a>(
+    repo: &Repo,
+    name: &str,
+    https: &'a Https,
+    kept: Option<&str>,
+) -> Result<Client<'a>> {
     let config = remote::get(repo, name)?;
     let base = BaseUrl::parse(&config.url)?;
     let mut client = Client::new(https, base);
-    if sign_in {
-        let signer = crate::ssh::Signer::for_remote(repo, config.key.as_deref())?;
-        let public = signer.public_key();
-        let origin = client.base.origin.clone();
-        let first = std::cell::Cell::new(true);
-        client.keep_signed_in(
-            &public,
-            Box::new(move |statement| {
-                // Later calls sign in again mid-command, which may ask for
-                // a touch or a passphrase; say why.
-                if !first.replace(false) {
-                    eprintln!(
-                        "Your session with {} expired; signing in again.",
-                        ui::printable(&origin)
-                    );
-                }
-                signer
-                    .sign(NAMESPACE, statement)
-                    .map_err(|err| butter_core::Error::Sync(format!("{err:#}")))
-            }),
-        )?;
+    let signer = crate::ssh::Signer::for_remote(repo, config.key.as_deref())?;
+    let public = signer.public_key();
+    let origin = client.base.origin.clone();
+    // A kept challenge the host refuses is followed by the usual sign-in,
+    // so two signatures can start a command.
+    let starting = std::cell::Cell::new(if kept.is_some() { 2u8 } else { 1 });
+    let sign: butter_core::sync::client::SignIn = Box::new(move |statement| {
+        // Later calls sign in again mid-command, which may ask for a touch
+        // or a passphrase; say why.
+        if starting.get() == 0 {
+            eprintln!(
+                "Your session with {} expired; signing in again.",
+                ui::printable(&origin)
+            );
+        }
+        starting.set(starting.get().saturating_sub(1));
+        signer
+            .sign(NAMESPACE, statement)
+            .map_err(|err| butter_core::Error::Sync(format!("{err:#}")))
+    });
+    match kept {
+        Some(challenge) => client.sign_in_with_kept(&public, sign, challenge)?,
+        None => client.keep_signed_in(&public, sign)?,
     }
     Ok(client)
 }

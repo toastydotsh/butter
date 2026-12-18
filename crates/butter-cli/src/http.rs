@@ -90,10 +90,21 @@ impl Transport for Https {
             .to_ascii_lowercase();
         let encoded = header("content-encoding").is_some_and(|value| value != "identity");
         let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str().starts_with("butter-") || name.as_str() == "server-timing"
+            })
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+            })
+            .collect();
         Ok(Response {
             status,
             content_type,
             encoded,
+            headers,
             body: Box::new(MinRate::receiving(response.into_body().into_reader())),
         })
     }

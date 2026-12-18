@@ -285,6 +285,61 @@ On a 401 a client gets a new session and retries once. Butter also gets one
 before streaming a push within two minutes of the session's end, and gets
 a new session at most once a minute.
 
+### Signing in with a request
+
+Optional, and for speed: a command that asks for a challenge, then a
+session, then what it came for makes two round trips more than it needs.
+
+A session's response MAY carry a challenge for the client's next sign-in:
+
+```json
+{"token": "...", "expires_in": 600, "user": "essam",
+ "next_challenge": "Zk1uQ3J5cHRvR3JhcGhpY2FsbHlSYW5kb21CeXRlczEyMzQ", "next_expires_in": 604800}
+```
+
+`next_challenge` is a challenge like any other, for the same key and path,
+that stays good for `next_expires_in` seconds, at most 30 days. It isn't a
+secret: only a signature by the key makes it worth anything, and it signs in
+once. A client MAY write it to disk, with the remote it came from, and MUST
+check it as it checks any challenge.
+
+A host that sends `next_challenge` MUST also accept a signed statement in
+place of a session on every endpoint that takes one, in the request's
+`Authorization` header:
+
+```text
+Authorization: Butter-Signed <unpadded base64url of {"key": ..., "statement": ..., "signature": ...}>
+```
+
+The JSON object is the body `auth/session` takes, and the host checks it
+exactly as it does there, challenge and all. If any check fails it answers
+401 `unauthenticated` and does nothing else. Otherwise it starts a session,
+handles the request as one made with that session, and adds to its
+response, whatever the response's status:
+
+```text
+Butter-Session: <token>
+Butter-Session-Expires-In: 600
+Butter-Session-User: essam
+Butter-Next-Challenge: <challenge>
+Butter-Next-Challenge-Expires-In: 604800
+```
+
+`Butter-Session-User` percent-encodes every byte of the name outside
+`0x21`-`0x7E`, and `%`. The last two headers are optional, as
+`next_challenge` is. A host rate-limits signed requests as it does
+`auth/session`.
+
+A client with a kept challenge MAY send its first request this way, and
+uses the session from the response's headers for the rest of the command.
+It forgets the challenge once it has sent it, keeps the next one if it got
+one, and on a 401 signs in the usual way and sends the request again. It
+doesn't sign in this way with a request whose body it streams.
+
+A kept challenge makes a signature good for longer than a minute, so a
+host SHOULD let a key hold only a few of them for a path, and a signed
+statement is still only ever sent to the host it names.
+
 ## Bookmarks
 
 `GET /butter/v1/bookmarks` returns every bookmark:

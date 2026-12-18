@@ -39,6 +39,70 @@ pub struct Client<'a> {
     expires: Cell<Option<Instant>>,
     /// When the client last signed in again.
     renewed: Cell<Option<Instant>>,
+    /// A challenge kept from an earlier command, to sign in with on the
+    /// first request.
+    kept: RefCell<Option<String>>,
+    /// Whether this command sent the kept challenge.
+    sent_kept: Cell<bool>,
+    /// The challenge the host gave to keep for the next command.
+    next: RefCell<Option<KeptChallenge>>,
+}
+
+/// A challenge a host gave to sign in with later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptChallenge {
+    pub challenge: String,
+    /// How long it stays good, in seconds from when it was given.
+    pub expires_in: u64,
+}
+
+/// The longest a kept challenge is trusted to stay good: 30 days.
+const MAX_KEPT_SECS: u64 = 30 * 24 * 3600;
+
+/// Whether `challenge` is 43 characters of unpadded base64url.
+fn is_challenge(challenge: &str) -> bool {
+    challenge.len() == 43
+        && challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether `token` can be a session token.
+fn is_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 512 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Unpadded base64url.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..=chunk.len() {
+            out.push(ALPHABET[(group >> (18 - 6 * index)) as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` in a header value, or `None` if it isn't UTF-8.
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = value.get(at + 1..at + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The least time between signing in again, so a host answering 401 to
@@ -166,6 +230,10 @@ struct Session {
     user: String,
     #[serde(default)]
     expires_in: Option<u64>,
+    #[serde(default)]
+    next_challenge: Option<String>,
+    #[serde(default)]
+    next_expires_in: Option<u64>,
 }
 
 /// Parses a bookmarks map from a host, checking every name and ID.
@@ -193,6 +261,20 @@ pub fn parse_commit_id(text: &str) -> Result<ObjectId> {
     }
 }
 
+/// An OpenSSH public key line without its comment, as hosts take it, and
+/// the key's SHA-256 fingerprint.
+fn key_line(key: &str) -> Result<(String, String)> {
+    let mut public = PublicKey::from_openssh(key.trim())
+        .map_err(|err| Error::Sync(format!("the sign-in key isn't an SSH public key: {err}")))?;
+    public.set_comment("");
+    let line = public
+        .to_openssh()
+        .map_err(|err| Error::Sync(err.to_string()))?
+        .trim()
+        .to_owned();
+    Ok((line, public.fingerprint(HashAlg::Sha256).to_string()))
+}
+
 impl<'a> Client<'a> {
     pub fn new(transport: &'a dyn Transport, base: BaseUrl) -> Self {
         Client {
@@ -203,6 +285,9 @@ impl<'a> Client<'a> {
             renew: None,
             expires: Cell::new(None),
             renewed: Cell::new(None),
+            kept: RefCell::new(None),
+            sent_kept: Cell::new(false),
+            next: RefCell::new(None),
         }
     }
 
@@ -228,6 +313,110 @@ impl<'a> Client<'a> {
         self.token.borrow().is_some()
     }
 
+    /// Whether this command sent the challenge it was given to sign in
+    /// with, which is no good to another.
+    pub fn sent_kept_challenge(&self) -> bool {
+        self.sent_kept.get()
+    }
+
+    /// The challenge the host gave to keep for the next command, if any.
+    pub fn next_challenge(&self) -> Option<KeptChallenge> {
+        self.next.borrow().clone()
+    }
+
+    /// Keeps a host's challenge for the next command, if it's one.
+    fn keep_next(&self, challenge: Option<String>, expires_in: Option<u64>) {
+        if let (Some(challenge), Some(expires_in)) = (challenge, expires_in)
+            && is_challenge(&challenge)
+        {
+            self.next.replace(Some(KeptChallenge {
+                challenge,
+                expires_in: expires_in.min(MAX_KEPT_SECS),
+            }));
+        }
+    }
+
+    /// Starts the session a host said it started, checking it as one from
+    /// `auth/session`.
+    fn start_session(&self, token: String, user: String, expires_in: Option<u64>) -> Result<()> {
+        if !is_token(&token) {
+            return Err(Error::Sync(
+                "the host sent a malformed session token".to_owned(),
+            ));
+        }
+        // Signing in again must not quietly become someone else.
+        let previous = self.user.borrow().clone();
+        if previous.is_some_and(|previous| previous != user) {
+            return Err(Error::Sync(
+                "the host signed us in again as a different user".to_owned(),
+            ));
+        }
+        self.token.replace(Some(token));
+        self.user.replace(Some(user));
+        let lifetime = expires_in.unwrap_or(600).min(3600);
+        self.expires
+            .set(Instant::now().checked_add(Duration::from_secs(lifetime)));
+        Ok(())
+    }
+
+    /// Sends a request that signs in with the kept `challenge`, as the
+    /// protocol's "Signing in with a request" describes. `None` means the
+    /// host refused the sign-in, and the caller signs in the usual way.
+    fn send_signing_in(
+        &self,
+        method: &'static str,
+        path: &str,
+        content_type: &str,
+        body: Body,
+        challenge: String,
+    ) -> Result<Option<Response>> {
+        let Some((key, sign)) = &self.renew else {
+            return Ok(None);
+        };
+        let (key_line, fingerprint) = key_line(key)?;
+        let statement = Statement {
+            origin: self.base.origin.clone(),
+            repository: self.base.path.clone(),
+            challenge,
+            key: fingerprint,
+            time: crate::repo::now().millis,
+        }
+        .encode();
+        let signature = sign(&statement)?;
+        let signed = json!({"key": key_line, "statement": statement, "signature": signature});
+        let header = format!("Butter-Signed {}", base64url(signed.to_string().as_bytes()));
+        self.sent_kept.set(true);
+        let response = match self.send_with(method, path, content_type, body, Some(header)) {
+            Err(Error::Host { status: 401, .. }) => return Ok(None),
+            other => other?,
+        };
+        let header = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|(found, _)| found == name)
+                .map(|(_, value)| value.clone())
+        };
+        let number = |name: &str| header(name).and_then(|value| value.parse::<u64>().ok());
+        let user = header("butter-session-user").and_then(|user| percent_decode(&user));
+        match (header("butter-session"), user) {
+            (Some(token), Some(user)) => {
+                self.start_session(token, user, number("butter-session-expires-in"))?;
+                self.renewed.set(Some(Instant::now()));
+                self.keep_next(
+                    header("butter-next-challenge"),
+                    number("butter-next-challenge-expires-in"),
+                );
+            }
+            // A host that answered without signing in, such as one that
+            // serves a public repository to anyone.
+            _ => {
+                self.renew()?;
+            }
+        }
+        Ok(Some(response))
+    }
+
     /// Sends a request. If the session expired, signs in again, once, and
     /// resends it, so long operations such as a split push can finish.
     fn send(
@@ -237,9 +426,31 @@ impl<'a> Client<'a> {
         content_type: &str,
         body: MakeBody,
     ) -> Result<Response> {
-        let signed_in = self.is_signed_in();
         let auth = path.starts_with("/butter/v1/auth/");
         let first = body()?;
+        // The first request of a command with a kept challenge signs in.
+        let kept = if auth || self.is_signed_in() {
+            None
+        } else {
+            self.kept.take()
+        };
+        let first = match kept {
+            Some(_) if matches!(first, Body::Reader(_)) => {
+                self.renew()?;
+                first
+            }
+            Some(challenge) => {
+                if let Some(response) =
+                    self.send_signing_in(method, path, content_type, first, challenge)?
+                {
+                    return Ok(response);
+                }
+                self.renew()?;
+                body()?
+            }
+            None => first,
+        };
+        let signed_in = self.is_signed_in();
         let ending = self
             .expires
             .get()
@@ -262,6 +473,22 @@ impl<'a> Client<'a> {
         content_type: &str,
         body: Body,
     ) -> Result<Response> {
+        let session = self
+            .token
+            .borrow()
+            .as_ref()
+            .map(|token| format!("Butter-Session {token}"));
+        self.send_with(method, path, content_type, body, session)
+    }
+
+    fn send_with(
+        &self,
+        method: &'static str,
+        path: &str,
+        content_type: &str,
+        body: Body,
+        authorization: Option<String>,
+    ) -> Result<Response> {
         let mut headers = vec![(
             "Accept",
             "application/json, application/x-butter-pack, application/octet-stream".to_owned(),
@@ -269,8 +496,8 @@ impl<'a> Client<'a> {
         if !matches!(body, Body::Empty) {
             headers.push(("Content-Type", content_type.to_owned()));
         }
-        if let Some(token) = self.token.borrow().as_ref() {
-            headers.push(("Authorization", format!("Butter-Session {token}")));
+        if let Some(authorization) = authorization {
+            headers.push(("Authorization", authorization));
         }
         let response = self
             .transport
@@ -294,6 +521,13 @@ impl<'a> Client<'a> {
         }
         if response.status != 200 {
             return Err(host_error(response));
+        }
+        if let Some((_, timing)) = response
+            .headers
+            .iter()
+            .find(|(name, _)| name == "server-timing")
+        {
+            crate::trace::note(path, timing);
         }
         Ok(response)
     }
@@ -397,31 +631,34 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
+    /// Like [`Client::keep_signed_in`], but signs in with the client's
+    /// first request, using `challenge`, which the host gave an earlier
+    /// command to keep. If the host refuses it, the client signs in the
+    /// usual way then.
+    pub fn sign_in_with_kept(
+        &mut self,
+        key: &str,
+        sign: SignIn<'a>,
+        challenge: &str,
+    ) -> Result<()> {
+        if !is_challenge(challenge) {
+            return self.keep_signed_in(key, sign);
+        }
+        key_line(key)?;
+        self.renew = Some((key.to_owned(), sign));
+        self.kept.replace(Some(challenge.to_owned()));
+        Ok(())
+    }
+
     fn sign_in_with(&self, key: &str, sign: &dyn Fn(&str) -> Result<String>) -> Result<()> {
-        let public = PublicKey::from_openssh(key.trim()).map_err(|err| {
-            Error::Sync(format!("the sign-in key isn't an SSH public key: {err}"))
-        })?;
-        let key_line = {
-            let mut public = public.clone();
-            public.set_comment("");
-            public
-                .to_openssh()
-                .map_err(|err| Error::Sync(err.to_string()))?
-                .trim()
-                .to_owned()
-        };
+        let (key_line, fingerprint) = key_line(key)?;
         self.token.replace(None);
         let challenge: Challenge = self.json(
             "POST",
             "/butter/v1/auth/challenge",
             Some(json!({"key": key_line})),
         )?;
-        let valid = challenge.challenge.len() == 43
-            && challenge
-                .challenge
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !valid {
+        if !is_challenge(&challenge.challenge) {
             return Err(Error::Sync(
                 "the host sent a malformed challenge".to_owned(),
             ));
@@ -430,7 +667,7 @@ impl<'a> Client<'a> {
             origin: self.base.origin.clone(),
             repository: self.base.path.clone(),
             challenge: challenge.challenge,
-            key: public.fingerprint(HashAlg::Sha256).to_string(),
+            key: fingerprint,
             time: crate::repo::now().millis,
         }
         .encode();
@@ -440,26 +677,8 @@ impl<'a> Client<'a> {
             "/butter/v1/auth/session",
             Some(json!({"key": key_line, "statement": statement, "signature": signature})),
         )?;
-        let token_ok = !session.token.is_empty()
-            && session.token.len() <= 512
-            && session.token.bytes().all(|b| b.is_ascii_graphic());
-        if !token_ok {
-            return Err(Error::Sync(
-                "the host sent a malformed session token".to_owned(),
-            ));
-        }
-        // Signing in again must not quietly become someone else.
-        let previous = self.user.borrow().clone();
-        if previous.is_some_and(|previous| previous != session.user) {
-            return Err(Error::Sync(
-                "the host signed us in again as a different user".to_owned(),
-            ));
-        }
-        self.token.replace(Some(session.token));
-        self.user.replace(Some(session.user));
-        let lifetime = session.expires_in.unwrap_or(600).min(3600);
-        self.expires
-            .set(Instant::now().checked_add(Duration::from_secs(lifetime)));
+        self.start_session(session.token, session.user, session.expires_in)?;
+        self.keep_next(session.next_challenge, session.next_expires_in);
         Ok(())
     }
 

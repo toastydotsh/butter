@@ -29,6 +29,9 @@ pub struct Response {
     /// Whether the response had a `Content-Encoding` header, which the
     /// protocol forbids.
     pub encoded: bool,
+    /// The headers the protocol reads: those named `butter-...`, and
+    /// `server-timing`, with lowercase names.
+    pub headers: Vec<(String, String)>,
     pub body: Box<dyn Read + Send>,
 }
 

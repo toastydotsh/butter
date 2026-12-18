@@ -42,6 +42,8 @@ const ECHO_PUSH: u16 = 0;
 struct Script {
     answers: RefCell<VecDeque<Answer>>,
     requests: RefCell<Vec<Recorded>>,
+    /// Response headers, by which answer they come with.
+    headers: RefCell<std::collections::HashMap<usize, Vec<(String, String)>>>,
 }
 
 impl Script {
@@ -59,6 +61,17 @@ impl Script {
         self.answers
             .borrow_mut()
             .push_back((status, content_type, body, encoded));
+        self
+    }
+
+    /// Adds response headers to the answer scripted last.
+    fn headers(self, headers: &[(&str, &str)]) -> Self {
+        let index = self.answers.borrow().len() - 1;
+        let headers = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        self.headers.borrow_mut().insert(index, headers);
         self
     }
 
@@ -109,6 +122,11 @@ impl Transport for Script {
             status,
             content_type: content_type.to_owned(),
             encoded,
+            headers: self
+                .headers
+                .borrow_mut()
+                .remove(&(self.requests.borrow().len() - 1))
+                .unwrap_or_default(),
             body: Box::new(io::Cursor::new(body)),
         })
     }
@@ -362,6 +380,100 @@ fn reviews_are_asked_for_again_only_when_the_host_says_they_changed() {
     assert_eq!(script.requests.borrow().len(), 2);
 }
 
+const KEPT: &str = "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ";
+const NEXT: &str = "Zk1uQ3J5cHRvR3JhcGhpY2FsbHlSYW5kb21CeXRlczE";
+
+/// A client that signs in with `KEPT` on its first request.
+fn client_with_kept(script: &Script) -> Client<'_> {
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let public = key.public_key().to_openssh().unwrap();
+    let mut client = Client::new(script, base());
+    client
+        .sign_in_with_kept(
+            &public,
+            Box::new(move |statement| {
+                Ok(SshSig::sign(
+                    &key,
+                    super::auth::NAMESPACE,
+                    HashAlg::Sha512,
+                    statement.as_bytes(),
+                )
+                .unwrap()
+                .to_pem(LineEnding::LF)
+                .unwrap())
+            }),
+            KEPT,
+        )
+        .unwrap();
+    client
+}
+
+#[test]
+fn a_kept_challenge_signs_in_with_the_first_request() {
+    let main = ObjectId::from_hex(&"ab".repeat(32)).unwrap();
+    let script = Script::default()
+        .json(200, bookmarks_json(&main))
+        .headers(&[
+            ("butter-session", "tok"),
+            ("butter-session-expires-in", "600"),
+            ("butter-session-user", "mo%20a"),
+            ("butter-next-challenge", NEXT),
+            ("butter-next-challenge-expires-in", "604800"),
+        ])
+        .json(200, bookmarks_json(&main));
+    let client = client_with_kept(&script);
+    assert!(script.requests.borrow().is_empty());
+    client.bookmarks().unwrap();
+    client.bookmarks().unwrap();
+
+    let requests = script.requests.borrow();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].url.ends_with("/butter/v1/bookmarks"));
+    let sent = authorization(&requests[0]).unwrap();
+    let signed = sent.strip_prefix("Butter-Signed ").unwrap();
+    assert!(
+        signed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    assert_eq!(
+        authorization(&requests[1]).as_deref(),
+        Some("Butter-Session tok")
+    );
+    assert_eq!(client.user().as_deref(), Some("mo a"));
+    assert!(client.sent_kept_challenge());
+    let next = client.next_challenge().unwrap();
+    assert_eq!((next.challenge.as_str(), next.expires_in), (NEXT, 604_800));
+}
+
+#[test]
+fn a_refused_kept_challenge_is_followed_by_the_usual_sign_in() {
+    let main = ObjectId::from_hex(&"ab".repeat(32)).unwrap();
+    let script = Script::default()
+        .json(401, host_failure("unauthenticated"))
+        .json(200, json!({"challenge": NEXT, "expires_in": 60}))
+        .json(
+            200,
+            json!({"token": "tok", "expires_in": 600, "user": "mohammad"}),
+        )
+        .json(200, bookmarks_json(&main));
+    let client = client_with_kept(&script);
+    client.bookmarks().unwrap();
+
+    let requests = script.requests.borrow();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].url.ends_with("/auth/challenge"));
+    assert_eq!(authorization(&requests[1]), None);
+    assert!(requests[2].url.ends_with("/auth/session"));
+    assert_eq!(
+        authorization(&requests[3]).as_deref(),
+        Some("Butter-Session tok")
+    );
+    // The host gave nothing to keep, and the kept one is spent.
+    assert!(client.sent_kept_challenge());
+    assert_eq!(client.next_challenge(), None);
+}
+
 #[test]
 fn hints_are_kept_for_a_remote_until_its_url_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -371,6 +483,7 @@ fn hints_are_kept_for_a_remote_until_its_url_changes() {
         signs_in: true,
         releases: Some("3-1797580000".to_owned()),
         reviews: Some("9-1797580001".to_owned()),
+        challenge: Some((KEPT.to_owned(), 1_900_000_000)),
     };
     push::remember(&repo, "origin", &hints).unwrap();
     assert_eq!(push::hints(&repo, "origin"), hints);

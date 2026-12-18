@@ -84,6 +84,10 @@ struct SyncState {
     /// What the host said its reviews were when this repository last had
     /// every review of the commits it had fetched.
     reviews: Option<String>,
+    /// A challenge the host gave to sign in with next time, and when it
+    /// stops being good, in seconds since the Unix epoch. Not a secret:
+    /// it's worth nothing without a signature by the key.
+    challenge: Option<(String, u64)>,
 }
 
 /// What a remote's last fetch learned that saves the next one a request.
@@ -97,6 +101,34 @@ pub struct Hints {
     /// What the host said its reviews were when this repository last had
     /// every review of the commits it had fetched.
     pub reviews: Option<String>,
+    /// A challenge the host gave to sign in with next time, and when it
+    /// stops being good, in seconds since the Unix epoch.
+    pub challenge: Option<(String, u64)>,
+}
+
+impl Hints {
+    /// The kept challenge, if it's good for at least another minute.
+    pub fn usable_challenge(&self) -> Option<&str> {
+        let (challenge, until) = self.challenge.as_ref()?;
+        (unix_now() + 60 < *until).then_some(challenge.as_str())
+    }
+
+    /// Takes in what `client` learned about signing in: the challenge it
+    /// was given for next time, in place of one it used up.
+    pub fn note_sign_in(&mut self, client: &Client) {
+        if let Some(next) = client.next_challenge() {
+            self.challenge = Some((next.challenge, unix_now() + next.expires_in));
+        } else if client.sent_kept_challenge() {
+            self.challenge = None;
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
 }
 
 /// The hints kept for `remote`. None are kept for a remote that's gone or
@@ -113,6 +145,7 @@ pub fn hints(repo: &Repo, remote: &str) -> Hints {
             signs_in: state.signs_in,
             releases: state.releases,
             reviews: state.reviews,
+            challenge: state.challenge,
         },
         Err(_) => Hints::default(),
     }
@@ -130,6 +163,7 @@ pub fn remember(repo: &Repo, remote: &str, hints: &Hints) -> Result<()> {
         state.signs_in = hints.signs_in;
         state.releases = hints.releases.clone();
         state.reviews = hints.reviews.clone();
+        state.challenge = hints.challenge.clone();
     })
 }
 
