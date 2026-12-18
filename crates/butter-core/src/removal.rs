@@ -188,8 +188,7 @@ pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -
                 // Read whole, so damaged contents are found now, and dropped
                 // for a fetch to replace, rather than partway through a
                 // checkout already recorded.
-                if !large_is_intact(&store, &entry.id) {
-                    let _ = store.delete_large(&entry.id);
+                if !large_is_intact(&store, &entry.id)? {
                     return Err(Error::LargeFileMissing(
                         String::from_utf8_lossy(&change.path).into_owned(),
                     ));
@@ -202,12 +201,27 @@ pub(crate) fn check_checkouts(repo_dir: &Path, moves: &[(ObjectId, ObjectId)]) -
     Ok(())
 }
 
-/// Whether a large file is here and its contents match its ID.
-fn large_is_intact(store: &Store, id: &ObjectId) -> bool {
-    let Ok(mut contents) = store.open_large(id) else {
-        return false;
+/// Whether a large file is here and its contents match its ID. Contents
+/// that don't match are deleted, so a fetch can replace them; any other
+/// error, such as one reading, leaves them alone and is returned.
+fn large_is_intact(store: &Store, id: &ObjectId) -> Result<bool> {
+    let mut contents = match store.open_large(id) {
+        Ok(contents) => contents,
+        Err(StoreError::NotFound(_)) => return Ok(false),
+        Err(err) => return Err(err.into()),
     };
-    std::io::copy(&mut contents, &mut std::io::sink()).is_ok() && contents.finish().is_ok()
+    std::io::copy(&mut contents, &mut std::io::sink()).map_err(|source| Error::Io {
+        context: format!("reading large file {id}"),
+        source,
+    })?;
+    match contents.finish() {
+        Ok(()) => Ok(true),
+        Err(StoreError::Corrupt { .. }) => {
+            let _ = store.delete_large(id);
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Whether a commit the current view shows, or one of its ancestors,
@@ -511,7 +525,6 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
     let mut scan = Scan::default();
     let mut seen = HashSet::new();
     let mut kept: Option<HashSet<ObjectId>> = None;
-    let mut candidates_large = Vec::new();
     // The files to scan, in timeline order: the event, path, and contents.
     let mut candidates = Vec::new();
     for (position, event) in events.iter().enumerate() {
@@ -539,19 +552,11 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             // Large files are scanned too when they're here and small, so a
             // project can't turn scanning off by calling every file large;
             // the rest count as unscanned.
-            if entry.kind.is_large() {
-                match read_large_at_most(repo, &entry.id) {
-                    Some(contents) => {
-                        candidates_large.push((position as u64, change.path, entry.id, contents))
-                    }
-                    None => scan.unscanned += 1,
-                }
+            let large = entry.kind.is_large();
+            if !large && !repo.store().contains(&entry.id) {
                 continue;
             }
-            if !repo.store().contains(&entry.id) {
-                continue;
-            }
-            candidates.push((position as u64, change.path, entry.id));
+            candidates.push((position as u64, change.path, entry.id, large));
         }
     }
 
@@ -561,9 +566,12 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
     let mut cache = FindingsCache::load(repo, scanner);
     let results: Vec<Option<Vec<String>>> = candidates
         .par_iter()
-        .map(|(_, _, id)| {
+        .map(|(_, _, id, large)| {
             if let Some(rules) = cache.found.get(id) {
                 return Some(rules.clone());
+            }
+            if *large {
+                return read_large_at_most(repo, id).map(|contents| rules_in(scanner, &contents));
             }
             match repo.store().read_blob_at_most(id, MAX_SCANNED_LEN) {
                 Ok(Some(contents)) => Some(rules_in(scanner, &contents)),
@@ -571,24 +579,13 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             }
         })
         .collect();
-    for (event, path, object, contents) in candidates_large {
-        let rules = rules_in(scanner, &contents);
-        if !rules.is_empty() {
-            scan.leftovers.push(Leftover {
-                event,
-                path,
-                object,
-                rules,
-            });
-        }
-    }
-    for ((_, _, id), rules) in candidates.iter().zip(&results) {
+    for ((_, _, id, _), rules) in candidates.iter().zip(&results) {
         if let Some(rules) = rules.as_ref().filter(|rules| !rules.is_empty()) {
             cache.remember(*id, rules);
         }
     }
     cache.save(repo);
-    for ((event, path, object), rules) in candidates.into_iter().zip(results) {
+    for ((event, path, object, _), rules) in candidates.into_iter().zip(results) {
         match rules {
             None => scan.unscanned += 1,
             Some(rules) if rules.is_empty() => {}

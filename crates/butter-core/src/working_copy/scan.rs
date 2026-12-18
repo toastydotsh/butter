@@ -405,11 +405,11 @@ fn sort_by_size(policy: &Policy, root: &Path, found: &mut Vec<Found>, skipped: &
             file.kind = file.kind.with_large(true);
             return true;
         }
-        let fits = file.size <= MAX_BLOB_SIZE;
+        let fits = file.size <= MAX_BLOB_SIZE && !(regular && policy.is_over_max(file.size));
         if !fits {
             skipped.push(Skipped {
                 path: root.join(OsStr::from_bytes(&file.path)),
-                reason: "it's larger than 4 GiB and `[large_files] max_mib`; name it in \
+                reason: "it's larger than `[large_files] max_mib`; name it in \
                          `[large_files] patterns` to keep it as a large file",
             });
         }

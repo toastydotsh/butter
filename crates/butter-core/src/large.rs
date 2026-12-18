@@ -58,6 +58,13 @@ impl Policy {
         }
     }
 
+    /// Whether the size rule would make a file of `size` bytes a large file
+    /// but for `max_mib`, so it's left out rather than stored as a blob.
+    pub fn is_over_max(&self, size: u64) -> bool {
+        self.threshold
+            .is_some_and(|threshold| size >= threshold && size > self.max)
+    }
+
     /// Whether a regular file at `path`, relative to the root, of `size`
     /// bytes, is a large file: matched by a pattern, whatever its size, or
     /// at least the threshold and at most the most.

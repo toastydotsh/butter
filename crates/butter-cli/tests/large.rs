@@ -160,7 +160,13 @@ fn the_size_rule_stops_at_max_mib_but_patterns_dont() {
     repo.write("grown.log", &big(5));
     repo.write("keep.bin", &big(6));
     repo.butter(&["status"]);
-    assert_eq!(entry(&repo, "grown.log").kind, EntryKind::File);
+    // Left out, not kept as an ordinary file a host would refuse.
+    let core = repo.open();
+    let commit = core
+        .read_commit(&core.working_copy_commit_id().unwrap())
+        .unwrap();
+    let tree: Tree = core.store().read(&commit.tree).unwrap();
+    assert!(tree.get(b"grown.log").is_none());
     assert_eq!(entry(&repo, "keep.bin").kind, EntryKind::LargeFile);
 }
 
