@@ -196,9 +196,10 @@ record of what happened, including edits that were later undone. Each
 event's text is capped at 64 KiB, and a tool's input at 16 KiB.
 
 Markers are optional. The review UI groups events by marker when there are
-any and shows a flat timeline when there are none. When an agent squashes or
-splits commits, butter moves the events, and their markers, with the hunks
-they produced. Squash and split don't exist yet.
+any and shows a flat timeline when there are none. Events belong to a
+change, so they stay with it when it's rewritten; `squash`, `absorb`, and
+`abandon` don't move them with the hunks they produced yet, as Known gaps
+says.
 
 ### Recording agents
 
@@ -776,7 +777,16 @@ descendants, which nothing depends on, since sync uses bookmarks.
   version of the commit being edited, so the change has two visible
   versions until it's abandoned, or rebased once its files no longer
   conflict. Rebasing a merge commit onto new
-  parents carries only the changes from its first parent.
+  parents carries only the changes from its first parent, so dropping a
+  merge commit that has commits on it, moving a commit out from under a
+  merge that has it as a later parent, and squashing a merge are refused.
+  Clean merges match `git merge-file` in all but a few cases on repeated
+  lines, where two diffs line up differently.
+- `squash`, `absorb`, and `abandon` don't move timeline events with the
+  hunks they produced: a squashed commit's events stay with its change, and
+  a dropped commit's timeline stays in its journal. A rebase changes trees
+  without an edit event, so a commit whose timeline made it trusted is no
+  longer trusted after one, which fails closed.
 - Checkout refuses a tree with two names the filesystem treats as one,
   files or directories, so a tree with `src/A/x` and `src/a/y` can't be
   checked out on macOS. It probes whether the filesystem ignores case and
