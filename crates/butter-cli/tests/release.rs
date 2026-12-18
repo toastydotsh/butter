@@ -89,3 +89,36 @@ fn gc_keeps_a_released_commit_nothing_else_reaches() {
     repo.butter(&["new", "-r", "v1.0"]);
     assert_eq!(repo.read("a.txt"), "released\n");
 }
+
+#[test]
+fn names_that_read_as_ids_and_oversized_records_are_refused() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "one\n");
+    repo.butter(&["new"]);
+    for name in ["2026", "deadbeef", "zzz"] {
+        let error = repo.butter_fails(&["release", "create", name, "-m", "no"]);
+        assert!(error.contains("isn't a valid"), "{name}: {error}");
+    }
+    // Control characters take six bytes each written out.
+    let long = "\u{1}".repeat(10_000);
+    let error = repo.butter_fails(&["release", "create", "v1.0", "-m", &long]);
+    assert!(error.contains("written out"), "{error}");
+
+    let core = repo.open();
+    let commit = resolve(&core, "@-").unwrap();
+    let statement = release::statement(&core, "v1.0", commit, "fine").unwrap();
+    let padded = format!("{}{}", statement.encode(), "x".repeat(70_000));
+    assert!(release::parse(&core, &padded).unwrap().is_none());
+}
+
+#[test]
+fn a_write_that_stopped_partway_doesnt_get_in_the_way() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "one\n");
+    repo.butter(&["new"]);
+    repo.butter(&["release", "create", "v1.0", "-m", "kept"]);
+    let dir = repo.root.join(".butter/releases");
+    std::fs::write(dir.join(".abc.tmp-123"), "butter release v1\nname").unwrap();
+    assert_eq!(repo.butter(&["release", "list"]).lines().count(), 1);
+    repo.butter(&["gc"]);
+}

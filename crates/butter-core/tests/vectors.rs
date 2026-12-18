@@ -554,3 +554,73 @@ fn auth_json() {
         }),
     );
 }
+
+#[test]
+fn releases_json() {
+    use butter_core::release::{Release, is_valid_release_name};
+
+    let commit = ObjectId::from_bytes([0x3f; 32]);
+    let release = |name: &str, message: &str| Release {
+        name: name.to_owned(),
+        commit,
+        author: "Mohammad".to_owned(),
+        email: "mohammad@example.com".to_owned(),
+        time: 1_800_000_000_000,
+        message: message.to_owned(),
+    };
+    let plain = release("v1.0", "The first release.").encode();
+    let escaped = release(
+        "releases/2026-12",
+        "Quotes \", backslashes \\, a tab\t, a newline\n, \u{1}, and <&> / \u{2028} é stay as they are.",
+    )
+    .encode();
+    let valid = [plain.as_str(), escaped.as_str()];
+    for text in valid {
+        assert!(Release::decode(text).is_some(), "{text}");
+    }
+    let invalid = [
+        ("an ID-shaped name", plain.replace("name v1.0", "name 2026")),
+        (
+            "a change-ID-shaped name",
+            plain.replace("name v1.0", "name zzz"),
+        ),
+        (
+            "a reserved name",
+            plain.replace("name v1.0", "name butter-upload/x"),
+        ),
+        (
+            "an uppercase commit",
+            plain.replace(&commit.to_hex(), &commit.to_hex().to_uppercase()),
+        ),
+        (
+            "the root commit",
+            plain.replace(&commit.to_hex(), &"0".repeat(64)),
+        ),
+        (
+            "a time with a leading zero",
+            plain.replace("time 1", "time 01"),
+        ),
+        (
+            "another escape for a letter",
+            plain.replace("The first", "\\u0054he first"),
+        ),
+        ("an escaped slash", escaped.replace("/ ", "\\/ ")),
+        ("a line after the message", format!("{plain}extra\n")),
+        ("no final newline", plain.trim_end().to_owned()),
+    ];
+    for (why, text) in &invalid {
+        assert!(Release::decode(text).is_none(), "{why}");
+    }
+    assert!(is_valid_release_name("v1.0") && !is_valid_release_name("deadbeef"));
+    check(
+        "releases.json",
+        json!({
+            "description": "Release records a host must accept as valid, and variations it must refuse. A record has one form: the message is written as JSON writes a string with `\\\"`, `\\\\`, `\\b`, `\\t`, `\\n`, `\\f`, `\\r`, and `\\u00xx` in lowercase hex for other characters below 0x20, and every other character, `/`, `<`, `>`, `&`, and U+2028 included, as it is.",
+            "valid": valid,
+            "invalid": invalid
+                .iter()
+                .map(|(why, text)| json!({"why": why, "record": text}))
+                .collect::<Vec<_>>(),
+        }),
+    );
+}

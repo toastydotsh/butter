@@ -126,14 +126,36 @@ fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetc
         }
         other => other?,
     };
-    if let Some(releases) = butter_core::sync::releases::fetch(repo, remote, &client)? {
+    // The bookmarks are recorded by now, so a problem with releases only
+    // costs those.
+    let releases = match butter_core::sync::releases::fetch(repo, remote, &client) {
+        Ok(releases) => releases,
+        Err(err) => {
+            eprintln!(
+                "warning: couldn't fetch releases from {}: {err}",
+                ui::printable(remote)
+            );
+            None
+        }
+    };
+    if let Some(releases) = releases {
         for name in &releases.added {
             println!("Release {}: new", ui::printable(name));
         }
-        for name in &releases.differing {
+        for name in &releases.signed {
+            println!("Release {}: now signed", ui::printable(name));
+        }
+        for differing in &releases.differing {
+            let note = match (differing.host_trusted, differing.here_trusted) {
+                (true, false) => {
+                    "; the host's copy is signed by a trusted reviewer and this one isn't, \
+                     so this one may have been replaced"
+                }
+                _ => "",
+            };
             eprintln!(
-                "warning: release {} on {} isn't the one here; kept this one",
-                ui::printable(name),
+                "warning: release {} on {} isn't the one here; kept this one{note}",
+                ui::printable(&differing.name),
                 ui::printable(remote)
             );
         }

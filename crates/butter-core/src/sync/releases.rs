@@ -9,7 +9,7 @@ use butter_store::object::ObjectKind;
 use super::client::Client;
 use super::fetch::{DEFAULT_MAX_FETCH_GIB, MAX_HAVES, MAX_WANTS, receive, remote_bookmarks};
 use crate::error::{Error, Result};
-use crate::release::{self, Recorded};
+use crate::release::{self, Existing, Recorded, Signature};
 use crate::repo::Repo;
 
 /// The optional protocol feature this needs.
@@ -20,11 +20,24 @@ pub const FEATURE: &str = "releases";
 pub struct FetchedReleases {
     /// Releases recorded here for the first time, by name.
     pub added: Vec<String>,
+    /// Releases here that the host has signed by a trusted reviewer since,
+    /// which now carry that signature.
+    pub signed: Vec<String>,
     /// Releases the host has under a name a different release has here,
     /// which are left as they are here.
-    pub differing: Vec<String>,
+    pub differing: Vec<Differing>,
     /// Records the host sent that aren't valid, which are ignored.
     pub invalid: usize,
+}
+
+/// A release the host has differently.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Differing {
+    pub name: String,
+    /// Whether the host's copy is signed by a trusted reviewer.
+    pub host_trusted: bool,
+    /// Whether the copy here is.
+    pub here_trusted: bool,
 }
 
 /// Records the releases `remote` has that this repository doesn't, with
@@ -34,9 +47,10 @@ pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Option<Fe
         return Ok(None);
     }
     let mut fetched = FetchedReleases::default();
+    let (reviewers, _) = crate::review::trusted_reviewers(repo)?;
     let mut wanted = Vec::new();
     for file in client.releases()? {
-        match release::parse(repo, &file)? {
+        match release::parse_with(&file, &reviewers) {
             Some(recorded) => wanted.push(recorded),
             None => fetched.invalid += 1,
         }
@@ -86,9 +100,22 @@ pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Option<Fe
         }
         match release::get(repo, &name)? {
             Some(existing) if existing.file == recorded.file => {}
-            Some(_) => fetched.differing.push(name),
+            // The same record, which a trusted reviewer has signed since.
+            Some(existing)
+                if existing.release == recorded.release
+                    && existing.signature == Signature::Unsigned
+                    && matches!(recorded.signature, Signature::SignedBy(_)) =>
+            {
+                release::store(repo, &recorded, Existing::SignatureOk)?;
+                fetched.signed.push(name);
+            }
+            Some(existing) => fetched.differing.push(Differing {
+                name,
+                host_trusted: matches!(recorded.signature, Signature::SignedBy(_)),
+                here_trusted: matches!(existing.signature, Signature::SignedBy(_)),
+            }),
             None => {
-                release::store(repo, &recorded, true)?;
+                release::store(repo, &recorded, Existing::SameOk)?;
                 fetched.added.push(name);
             }
         }

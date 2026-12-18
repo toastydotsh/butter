@@ -292,7 +292,8 @@ fn fetching_releases_records_them_with_their_commits() {
     let fetched = super::releases::fetch(&mut repo, "origin", &client)
         .unwrap()
         .unwrap();
-    assert_eq!(fetched.differing, ["v1.0"]);
+    let names: Vec<&str> = fetched.differing.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["v1.0"]);
     assert_eq!(
         crate::release::get(&repo, "v1.0")
             .unwrap()
@@ -308,6 +309,52 @@ fn fetching_releases_records_them_with_their_commits() {
     assert_eq!(
         super::releases::fetch(&mut repo, "origin", &client).unwrap(),
         None
+    );
+}
+
+#[test]
+fn fetching_a_signed_copy_of_an_unsigned_release_adds_the_signature() {
+    use crate::review::test_support::SoftwareSecurityKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let key = SoftwareSecurityKey::new(11);
+    let global = dir.path().join("butter.toml");
+    std::fs::write(
+        &global,
+        format!(
+            "[user]\nname = \"Mohammad\"\nemail = \"m@example.com\"\n\
+             [[review.reviewers]]\nname = \"Mohammad\"\nkey = {:?}\n",
+            key.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut repo = init_with_origin(&root, Some(&global));
+    std::fs::write(root.join("README"), "hello").unwrap();
+    snapshot(&mut repo).unwrap();
+    let main = repo.working_copy_commit_id().unwrap();
+    let statement = crate::release::statement(&repo, "v1.0", main, "First").unwrap();
+    crate::release::create(&repo, &statement, None).unwrap();
+
+    let signature = key.sign_in(
+        crate::release::NAMESPACE,
+        statement.encode().as_bytes(),
+        true,
+    );
+    let signed = crate::release::file(&statement, Some(&signature));
+    let script = Script::default()
+        .json(200, info_with(&["releases"]))
+        .json(200, json!({"releases": [signed]}));
+    let client = Client::new(&script, base());
+    let fetched = super::releases::fetch(&mut repo, "origin", &client)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.signed, ["v1.0"]);
+    let here = crate::release::get(&repo, "v1.0").unwrap().unwrap();
+    assert_eq!(
+        here.signature,
+        crate::release::Signature::SignedBy("Mohammad".to_owned())
     );
 }
 

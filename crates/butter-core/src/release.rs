@@ -28,6 +28,11 @@ const RELEASES_DIR: &str = "releases";
 /// The longest release message, in bytes.
 pub const MAX_MESSAGE_LEN: usize = 16 << 10;
 
+/// The longest record, encoded, and the longest file, with its signature,
+/// so whatever is stored reads back whole.
+pub const MAX_RECORD_LEN: usize = 32 << 10;
+pub const MAX_FILE_LEN: usize = 64 << 10;
+
 /// The most releases a repository keeps or a host lists.
 pub const MAX_RELEASES: usize = 100_000;
 
@@ -88,13 +93,22 @@ impl Release {
             && !self.author.contains(['\n', '\r'])
             && !self.email.contains(['\n', '\r'])
             && self.message.len() <= MAX_MESSAGE_LEN
+            && self.commit != ObjectId::ROOT
+            && self.encode().len() <= MAX_RECORD_LEN
     }
 }
 
 /// Whether `name` can name a release: the same rules as a bookmark's name,
-/// and not one the butter client keeps for itself.
+/// not one the butter client keeps for itself, and not one that reads as a
+/// commit or change ID, since releases arrive from hosts and could otherwise
+/// stand in for an ID.
 pub fn is_valid_release_name(name: &str) -> bool {
-    is_valid_bookmark_name(name) && !name.starts_with(crate::sync::push::UPLOAD_PREFIX)
+    let like_commit_id = name.bytes().all(|b| b.is_ascii_hexdigit());
+    let like_change_id = name.bytes().all(|b| (b'k'..=b'z').contains(&b));
+    is_valid_bookmark_name(name)
+        && !name.starts_with(crate::sync::push::UPLOAD_PREFIX)
+        && !like_commit_id
+        && !like_change_id
 }
 
 /// A release record as stored: the record, and its signature if it has one.
@@ -127,28 +141,32 @@ pub fn file(release: &Release, signature: Option<&str>) -> String {
 /// Reads a record file, checking its signature against the trusted
 /// reviewers. Returns `None` for a file that isn't a valid record.
 pub fn parse(repo: &Repo, file: &str) -> Result<Option<Recorded>> {
+    let (reviewers, _) = trusted_reviewers(repo)?;
+    Ok(parse_with(file, &reviewers))
+}
+
+/// Like [`parse`], with the trusted reviewers already read.
+pub(crate) fn parse_with(file: &str, reviewers: &[crate::review::Reviewer]) -> Option<Recorded> {
+    if file.len() > MAX_FILE_LEN {
+        return None;
+    }
     let (text, signature) = match split_signed(file) {
         Some((text, signature)) => (text, Some(signature)),
         None => (file, None),
     };
-    let Some(release) = Release::decode(text) else {
-        return Ok(None);
-    };
+    let release = Release::decode(text)?;
     let signature = match signature {
         None => Signature::Unsigned,
-        Some(signature) => {
-            let (reviewers, _) = trusted_reviewers(repo)?;
-            match verify_signature(NAMESPACE, text, signature, &reviewers) {
-                Ok(reviewer) => Signature::SignedBy(reviewer.name),
-                Err(_) => Signature::Untrusted,
-            }
-        }
+        Some(signature) => match verify_signature(NAMESPACE, text, signature, reviewers) {
+            Ok(reviewer) => Signature::SignedBy(reviewer.name),
+            Err(_) => Signature::Untrusted,
+        },
     };
-    Ok(Some(Recorded {
+    Some(Recorded {
         release,
         file: file.to_owned(),
         signature,
-    }))
+    })
 }
 
 fn releases_dir(repo: &Repo) -> PathBuf {
@@ -188,8 +206,8 @@ pub fn statement(repo: &Repo, name: &str, commit: ObjectId, message: &str) -> Re
     };
     if !release.is_valid() {
         return Err(Error::Sync(format!(
-            "a release message is at most {MAX_MESSAGE_LEN} bytes, and names and emails \
-             can't hold line breaks"
+            "a release message is at most {MAX_MESSAGE_LEN} bytes, and {MAX_RECORD_LEN} \
+             written out, and names and emails can't hold line breaks"
         )));
     }
     Ok(release)
@@ -206,26 +224,44 @@ pub fn create(repo: &Repo, release: &Release, signature: Option<&str>) -> Result
     let text = file(release, signature);
     let recorded = parse(repo, &text)?
         .ok_or_else(|| Error::Sync("that isn't a valid release record".to_owned()))?;
-    store(repo, &recorded, false)?;
+    store(repo, &recorded, Existing::Refuse)?;
     Ok(recorded)
 }
 
-/// Writes a record, unless a release of its name exists. With `same_ok`, an
-/// identical record already there is fine.
-pub(crate) fn store(repo: &Repo, recorded: &Recorded, same_ok: bool) -> Result<()> {
+/// How [`store`] treats a release of the same name already here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Existing {
+    /// Refuse.
+    Refuse,
+    /// Leave an identical file alone, and refuse any other.
+    SameOk,
+    /// Replace an unsigned release of the same record with this one, signed
+    /// by a trusted reviewer: the record never changes, but it can gain a
+    /// signature.
+    SignatureOk,
+}
+
+/// Writes a record, unless a release of its name exists, as `existing`
+/// says.
+pub(crate) fn store(repo: &Repo, recorded: &Recorded, existing: Existing) -> Result<()> {
     let name = &recorded.release.name;
     // Under the operation lock, and only if no `butter gc` ran since this
     // command started, since the record keeps its commit.
     let _lock = repo.lock_operations()?;
     repo.check_not_collected()?;
-    match get(repo, name)? {
-        Some(existing) if same_ok && existing.file == recorded.file => return Ok(()),
-        Some(_) => {
+    if let Some(current) = get(repo, name)? {
+        let gains_signature = existing == Existing::SignatureOk
+            && current.release == recorded.release
+            && current.signature == Signature::Unsigned
+            && matches!(recorded.signature, Signature::SignedBy(_));
+        if existing != Existing::Refuse && current.file == recorded.file {
+            return Ok(());
+        }
+        if !gains_signature {
             return Err(Error::Sync(format!(
                 "a release named {name:?} already exists"
             )));
         }
-        None => {}
     }
     if !repo.store().contains(&recorded.release.commit) {
         return Err(butter_store::StoreError::NotFound(recorded.release.commit).into());
@@ -239,6 +275,12 @@ pub(crate) fn store(repo: &Repo, recorded: &Recorded, same_ok: bool) -> Result<(
     write_atomic(&record_path(repo, name), recorded.file.as_bytes())
         .map_err(io_error(context()))?;
     sync_dir(&dir).map_err(io_error(context()))
+}
+
+/// Whether a file in the releases directory is named as a record is.
+fn is_record_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The release named `name`, if there is one.
@@ -258,13 +300,17 @@ pub fn list(repo: &Repo) -> Result<Vec<Recorded>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(io_error(format!("reading {}", dir.display()))(err)),
     };
+    let (reviewers, _) = trusted_reviewers(repo)?;
     let mut found = Vec::new();
     for entry in entries.take(MAX_RELEASES) {
         let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        if !is_record_name(&entry.file_name()) {
+            continue;
+        }
         let Some(file) = read_signed_file(&entry.path()) else {
             continue;
         };
-        if let Some(recorded) = parse(repo, &file)?
+        if let Some(recorded) = parse_with(&file, &reviewers)
             && record_path(repo, &recorded.release.name) == entry.path()
         {
             found.push(recorded);
@@ -294,9 +340,12 @@ pub(crate) fn commits(repo: &Repo) -> Result<Vec<ObjectId>> {
     };
     let mut commits = Vec::new();
     for entry in entries {
-        let path = entry
-            .map_err(io_error(format!("reading {}", dir.display())))?
-            .path();
+        let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        // A temporary file a write left when it stopped isn't a record.
+        if !is_record_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
         let release = read_signed_file(&path).and_then(|file| {
             let text = split_signed(&file).map_or(file.as_str(), |(text, _)| text);
             Release::decode(text)

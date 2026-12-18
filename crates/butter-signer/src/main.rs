@@ -34,8 +34,12 @@ use ssh_key::{HashAlg, LineEnding, SshSig};
 
 const STATE_DIR: &str = "/var/lib/butter-review-keys";
 
-/// The longest statement it signs. Real ones are a few hundred bytes.
+/// The longest statement it signs, unless its kind says otherwise. Real
+/// ones are a few hundred bytes.
 const MAX_MESSAGE_LEN: u64 = 4096;
+
+/// The longest release record, which holds a message.
+const MAX_RELEASE_LEN: u64 = 32 << 10;
 
 /// A kind of statement it signs.
 struct Statement {
@@ -48,6 +52,8 @@ struct Statement {
     /// The keys whose values must equal the subcommand's arguments, in
     /// order, so the prompt shows what's signed.
     summary: &'static [&'static str],
+    /// The longest statement of this kind.
+    max_len: u64,
 }
 
 const STATEMENTS: [Statement; 7] = [
@@ -59,6 +65,7 @@ const STATEMENTS: [Statement; 7] = [
             "change", "changes", "base", "commit", "reviewer", "email", "time",
         ],
         summary: &["change", "commit"],
+        max_len: MAX_MESSAGE_LEN,
     },
     Statement {
         command: "sign-trust",
@@ -66,6 +73,7 @@ const STATEMENTS: [Statement; 7] = [
         header: "butter trust v1",
         keys: &["id", "agent", "issuer", "email", "time"],
         summary: &["agent"],
+        max_len: MAX_MESSAGE_LEN,
     },
     Statement {
         command: "sign-redaction",
@@ -73,6 +81,7 @@ const STATEMENTS: [Statement; 7] = [
         header: "butter redaction v1",
         keys: &["change", "event", "reviewer", "time"],
         summary: &["change", "event"],
+        max_len: MAX_MESSAGE_LEN,
     },
     Statement {
         command: "sign-host-redaction",
@@ -88,6 +97,7 @@ const STATEMENTS: [Statement; 7] = [
             "time",
         ],
         summary: &["host", "repository", "change", "segment", "event"],
+        max_len: MAX_MESSAGE_LEN,
     },
     Statement {
         command: "sign-unredaction",
@@ -95,6 +105,7 @@ const STATEMENTS: [Statement; 7] = [
         header: "butter unredaction v1",
         keys: &["change", "event", "rule", "hash", "reviewer", "time"],
         summary: &["change", "event", "rule"],
+        max_len: MAX_MESSAGE_LEN,
     },
     Statement {
         command: "sign-release",
@@ -102,6 +113,7 @@ const STATEMENTS: [Statement; 7] = [
         header: "butter release v1",
         keys: &["name", "commit", "author", "email", "time", "message"],
         summary: &["name", "commit"],
+        max_len: MAX_RELEASE_LEN,
     },
     Statement {
         command: "sign-removal",
@@ -109,6 +121,7 @@ const STATEMENTS: [Statement; 7] = [
         header: "butter removal v1",
         keys: &["repository", "object", "reviewer", "time"],
         summary: &["object"],
+        max_len: MAX_MESSAGE_LEN,
     },
 ];
 
@@ -152,7 +165,7 @@ fn run() -> Result<(), String> {
         .ok_or_else(usage)?;
     let mut message = Vec::new();
     io::stdin()
-        .take(MAX_MESSAGE_LEN + 1)
+        .take(statement.max_len + 1)
         .read_to_end(&mut message)
         .map_err(|err| format!("reading the statement: {err}"))?;
     check_statement(statement, summary, &message)?;
@@ -185,7 +198,7 @@ fn check_statement(
     message: &[u8],
 ) -> Result<(), String> {
     let invalid = || "that isn't the butter statement the prompt named".to_owned();
-    if message.len() as u64 > MAX_MESSAGE_LEN || summary.len() != statement.summary.len() {
+    if message.len() as u64 > statement.max_len || summary.len() != statement.summary.len() {
         return Err(invalid());
     }
     // The prompt shows these before anything is checked, so refuse to sign
@@ -271,6 +284,9 @@ fn plain_summary(key: &str, value: &str) -> bool {
                 && value
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+                // Never one that reads as an ID.
+                && !value.bytes().all(|b| b.is_ascii_hexdigit())
+                && !value.bytes().all(|b| (b'k'..=b'z').contains(&b))
         }
         "segment" => {
             !value.is_empty()
@@ -480,6 +496,8 @@ mod tests {
             &["v1.0 (routine)", &commit],
             &release
         ));
+        let shaped = release.replace("name v1.0", "name 2026");
+        assert!(!check("sign-release", &["2026", &commit], &shaped));
         let object = "ab".repeat(32);
         let removal = format!(
             "butter removal v1\nrepository 0123456789abcdef0123456789abcdef\nobject {object}\n\
