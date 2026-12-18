@@ -101,10 +101,12 @@ release's commit.
 ### Large files
 
 Large files are kept outside the object store, so the history stays small
-and a clone downloads only the large files it checks out. Files of 8 MiB or
-more are large files, as are paths matching `patterns`, in `.gitignore`'s
-syntax, under `[large_files]`, which the project's `.butter.toml` can set;
-`threshold_mib = 0` turns off the size rule. A tree's entry for one has
+and a clone downloads only the large files it checks out. Files of 8 MiB
+up to `max_mib`, 4 GiB by default, are large files, as are paths matching
+`patterns`, in `.gitignore`'s syntax, whatever their size, under
+`[large_files]`, which the project's `.butter.toml` can set;
+`threshold_mib = 0` turns off the size rule. A change to `.butter.toml`
+makes the next snapshot look at every file again. A tree's entry for one has
 its own kind, and the blob ID its contents would have, and the contents
 are in the store's `large/` directory. A push uploads the ones the host
 lacks before it sends anything else, and `butter clone` downloads the ones
@@ -745,9 +747,18 @@ descendants, which nothing depends on, since sync uses bookmarks.
   one a reviewer deleted and signed again leaves two valid records. Locally,
   anything that can write `.butter` can delete a release and make another
   of that name; only a host keeps releases from changing.
-- Large files aren't scanned for secrets, and `butter remove-file` can't
-  remove one. A large file is downloaded whole before it's checked against
-  its ID, within `[sync] max_fetch_gib`.
+- Large files of up to 1 MiB are scanned for secrets like other leftover
+  files; larger ones count as unscanned. `butter remove-file` can't remove
+  a large file. A large file is downloaded whole, within `[sync]
+  max_fetch_gib`, before it's checked against its ID, and a host that sends
+  slowly can hold a download open. A push doesn't upload a large file again
+  if the host drops it between its check and the push; the push fails, and
+  running it again uploads it.
+- Converting large files to Git LFS pointers needs their SHA-256 and size,
+  which butter doesn't record yet.
+- Undo, redo, and `new -r` read every large file they'd check out before
+  recording anything, so a damaged one is found, dropped, and fetched
+  again; that reads those files twice.
 - `butter remove-file` deletes a file's contents but not its name, which
   stays in the timeline's trees. Contents a pushed or otherwise visible
   commit holds can't be removed, here or on a host; that needs rewriting

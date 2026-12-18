@@ -745,10 +745,13 @@ A large file's contents are never in a pack. They're uploaded before the
 push that refers to them, and downloaded when a client checks one out, so
 a clone downloads only the large files it needs. A large file is published
 when a published tree has an entry for it. An entry's ID is the blob ID of
-the contents: BLAKE3 of `blob`, a zero byte, and the contents.
+the contents: BLAKE3 of `blob`, a zero byte, and the contents. A host MAY
+add `"max_large_bytes": N` to `info`'s `limits`, the largest large file it
+accepts.
 
-`POST /butter/v1/large/check`, with a session, asks which of up to 1,000
-large files the host lacks for this repository:
+`POST /butter/v1/large/check`, with a session whose user may push (403
+`forbidden` otherwise), asks which of up to 1,000 large files the host
+lacks for this repository:
 
 ```json
 {"ids": ["8c1f..."]}
@@ -761,21 +764,28 @@ repository.
 
 `PUT /butter/v1/large/<id>`, with a session, and the contents as the body
 with `Content-Type: application/octet-stream`, uploads one. The host checks
-that the user may push (403 `forbidden`), and that the contents hash to the
-ID (400 `bad_request`). A host MAY refuse contents larger than it allows
-with 413 `too_large`. It answers `200` with `{}`, also for a large file it
-has already. An uploaded large file isn't published until a push publishes
-a tree with it, and a host MAY delete one no push refers to after a day.
+that the user may push (403 `forbidden`), and hashes the whole body,
+refusing contents that don't hash to the ID (400 `bad_request`) or are
+larger than it allows (413 `too_large`). Only then does it count the large
+file as uploaded to this repository, even if it stores the same contents
+for another, and answer `200` with `{}`; a repeat upload succeeds the same
+way. A host keeps an upload for at least a day after the last check or
+upload that named it, and for good once a push publishes it, so a check's
+answer stays true until the push that follows it.
 
 A push checks large files like objects: every large file reachable from a
 `new` must be published, or uploaded to this repository, or the push fails
 with 409 `missing_objects`, listing it.
 
 `GET /butter/v1/large/<id>`, with a session unless the repository is
-public, answers `200` with the contents as `application/octet-stream`, or
-404 `not_found` for a large file that isn't published in this repository.
-A client checks the contents against the ID, and applies its own size
-limit.
+public, answers `200` with the contents as `application/octet-stream`,
+with a `Content-Length`, or 404 `not_found` for a large file that isn't
+published in this repository. A client sends `Accept` with
+`application/octet-stream` among its types, checks the contents against
+the ID, and applies its own size limit.
+
+Removing file contents, as butter's `remove-file` does, never reaches a
+large file, here or on a host.
 
 ## Limits a client applies
 
