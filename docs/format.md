@@ -183,6 +183,54 @@ Readers check that the decompressed contents hash to the object's ID.
 New objects are written to `.butter/store/tmp/`, made durable, and then
 renamed into `objects/`, so a file in `objects/` is always complete.
 
+### Local packs
+
+A fetch that brings many objects stores them together instead, in a local
+pack: two files, `.butter/store/packs/<name>.pack` and `<name>.idx`. An
+object may be in `objects/`, in a pack, or both; a reader looks in both, and
+prefers the file in `objects/`. Packs never travel: the sync protocol's packs
+are a different format.
+
+A `.pack` file is:
+
+```text
+magic: 8 bytes        "BTRLPCK" followed by 0x01
+chunks, one after another, each a zstd frame
+```
+
+A chunk decompresses to objects one after another, each one kind byte
+followed by the body, as in an object's own file. A writer groups objects by
+kind, in the order they arrived, into chunks of about 4 MiB before
+compression, so versions of a file that arrive together compress together;
+an object larger than that has a chunk to itself. Objects of 1 GiB or more
+aren't packed.
+
+An `.idx` file is:
+
+```text
+magic: 8 bytes        "BTRLIDX" followed by 0x01
+count: u64            how many objects the pack holds
+fanout: 256 times u64 fanout[b] is how many objects have a first ID byte of
+                      b or less
+count times, sorted by ID:
+  id: 32 bytes
+  chunk offset: u64   where the object's chunk starts in the .pack file
+  chunk length: u32   the chunk's compressed length
+  offset: u32         where the object starts in the decompressed chunk
+  length: u32         its length there, kind byte included
+checksum: 32 bytes    the BLAKE3 hash of every byte before it
+```
+
+Integers are big-endian. A reader finds an object by its ID's first byte in
+the fanout, searches that range, decompresses the chunk, and checks that the
+contents hash to the ID, as for any stored object.
+
+A pack is written in `.butter/store/tmp/`, made durable, and renamed into
+`packs/`, the `.pack` file first: a pack is found by its index, so a `.pack`
+without an `.idx` is ignored, and deleted once it's an hour old. Packs are
+never changed. Deleting an object from one writes a new pack without it,
+then deletes the old index and the old pack.
+
 ## Timelines
 
 Timelines aren't objects. Each change's timeline is a journal file,

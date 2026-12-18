@@ -176,6 +176,8 @@ pub fn collect(repo: &mut Repo, keep: usize) -> Result<Collected> {
             collected.deleted_bytes += size;
         }
     }
+    // Packed objects leave the disk when their packs are rewritten.
+    repo.store().finish_deletions()?;
     // Large files: a kept tree's entry names one by the same ID.
     for id in repo.store().list_large()? {
         if live.contains(&id) {

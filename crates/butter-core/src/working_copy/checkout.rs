@@ -105,10 +105,16 @@ pub(crate) fn checkout(
     }
 
     // Each file is written independently, so write them in parallel.
-    let written: Vec<(Vec<u8>, FileState)> = changes
-        .par_iter()
+    // In the order their contents are stored, so files packed together are
+    // read together.
+    let mut to_write: Vec<_> = changes
+        .iter()
         .filter_map(|change| change.after.map(|entry| (change, entry)))
-        .map(|(change, entry)| write_file(store, &root_dir, &tmp_dir, &change.path, entry))
+        .collect();
+    to_write.sort_by_cached_key(|(_, entry)| store.locality(&entry.id));
+    let written: Vec<(Vec<u8>, FileState)> = to_write
+        .par_iter()
+        .map(|(change, entry)| write_file(store, &root_dir, &tmp_dir, &change.path, *entry))
         .collect::<Result<_>>()?;
     files.extend(written);
 

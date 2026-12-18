@@ -5,22 +5,28 @@
 //! move to `objects/` in [`Store::flush`], after their contents are durable. A
 //! file in `objects/` is therefore always complete, even after a crash.
 //!
+//! A fetch that brings many objects stores them together in a local pack
+//! under `packs/` instead; see [`crate::local_pack`]. Reads look in packs and
+//! in `objects/` alike.
+//!
 //! Several processes can write at once, so each one stages into its own
 //! directory and holds a lock on the `lock` file inside it while it runs. A
 //! staging directory whose lock is free belongs to a process that stopped,
 //! and [`Store::remove_stray_files`] deletes it.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::durable::sync_dir;
 use crate::durable::{random_suffix, sync_files};
 use crate::encoding::DecodeError;
 use crate::id::ObjectId;
+use crate::local_pack::{self, ChunkCache, Location, Pack, PackWriter};
 use crate::object::{LargeMeta, ObjectKind, StoredObject};
 
 /// zstd's fastest level. Snapshots hash and store every changed file, so
@@ -30,6 +36,15 @@ const COMPRESSION_LEVEL: i32 = 1;
 /// Flushing this many objects or fewer syncs each one, rather than the whole
 /// filesystem.
 const FEW_OBJECTS: usize = 64;
+
+/// A fetch that brings fewer objects and bytes than this stores them as
+/// separate files, so small fetches don't pile up small packs.
+const PACK_MIN_OBJECTS: usize = 256;
+const PACK_MIN_BYTES: usize = 8 << 20;
+
+/// How old a pack file without an index must be before cleanup deletes it.
+/// A pack moves into place just before its index does.
+const ORPHAN_PACK_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The largest blob the store accepts.
 pub const MAX_BLOB_SIZE: u64 = 4 << 30;
@@ -110,13 +125,127 @@ pub struct Store {
     /// Blobs whose writes were skipped since the last [`Store::take_reused_blobs`],
     /// because the store already had them.
     reused_blobs: Mutex<Vec<ObjectId>>,
+    /// Local packs, at `packs/<name>.pack` with `packs/<name>.idx`.
+    packs_dir: PathBuf,
+    packs: Mutex<PackSet>,
+    chunks: ChunkCache,
+    /// Packed objects garbage collection decided to delete, which go when
+    /// their packs are next rewritten.
+    doomed: Mutex<HashSet<ObjectId>>,
+}
+
+/// The packs a store knows of.
+#[derive(Default)]
+struct PackSet {
+    /// In `packs/`, as of `stamp`.
+    stored: Vec<Arc<Pack>>,
+    /// The packs directory's modification time when it was last listed.
+    stamp: Option<SystemTime>,
+    listed: bool,
+    /// Written since the last flush, still in this process's staging
+    /// directory.
+    staged: Vec<Arc<Pack>>,
+}
+
+/// Objects being received, such as from a fetch. They're kept in memory
+/// until there are enough for a pack; fewer are staged as separate files.
+/// Nothing is readable until [`Received::seal`], and nothing is durable
+/// until the store is flushed.
+pub struct Received<'a> {
+    store: &'a Store,
+    /// Whether the store held nothing when receiving began, so no object
+    /// can already be there.
+    fresh: bool,
+    pending: Vec<(ObjectId, ObjectKind, Vec<u8>)>,
+    pending_bytes: usize,
+    seen: crate::IdSet,
+    writer: Option<PackWriter>,
+}
+
+impl Received<'_> {
+    /// Stores an object received from another machine and returns its ID.
+    /// An existing copy is checked, and replaced if it's damaged, so a
+    /// fetch repairs what `butter verify` would report.
+    pub fn add(&mut self, kind: ObjectKind, body: Vec<u8>) -> Result<ObjectId> {
+        let id = ObjectId::hash(kind, &body);
+        self.add_hashed(id, kind, body)?;
+        Ok(id)
+    }
+
+    /// As [`Received::add`], for a body whose ID the caller has computed.
+    pub fn add_hashed(&mut self, id: ObjectId, kind: ObjectKind, body: Vec<u8>) -> Result<()> {
+        let size = body.len() as u64;
+        if size > max_size(kind) {
+            return Err(StoreError::TooLarge {
+                kind: kind.name(),
+                size,
+                max: max_size(kind),
+            });
+        }
+        if !self.seen.insert(id) {
+            return Ok(());
+        }
+        if !self.fresh
+            && self.store.contains(&id)
+            && self.store.check(&id).is_ok_and(|found| found == kind)
+        {
+            self.store.note_reused(kind, id);
+            return Ok(());
+        }
+        if body.len() >= local_pack::MAX_PACKED_OBJECT {
+            self.store.stage(id, kind, &body)?;
+            return Ok(());
+        }
+        if let Some(writer) = self.writer.as_mut() {
+            return writer
+                .add(id, kind, &body)
+                .map_err(io_error("writing a pack"));
+        }
+        self.pending_bytes += body.len();
+        self.pending.push((id, kind, body));
+        if self.pending.len() >= PACK_MIN_OBJECTS || self.pending_bytes >= PACK_MIN_BYTES {
+            let dir = self.store.staging_dir()?;
+            let mut writer = PackWriter::create(&dir, &format!("pack-{}", random_suffix()))
+                .map_err(io_error("creating a pack"))?;
+            for (id, kind, body) in self.pending.drain(..) {
+                writer
+                    .add(id, kind, &body)
+                    .map_err(io_error("writing a pack"))?;
+            }
+            self.writer = Some(writer);
+        }
+        Ok(())
+    }
+
+    /// Whether the store held nothing when receiving began.
+    pub fn into_empty_store(&self) -> bool {
+        self.fresh
+    }
+
+    /// Finishes receiving: everything added becomes readable, staged for
+    /// the next flush.
+    pub fn seal(mut self) -> Result<()> {
+        for (id, kind, body) in self.pending.drain(..) {
+            self.store.stage(id, kind, &body)?;
+        }
+        if let Some(writer) = self.writer.take() {
+            if writer.is_empty() {
+                writer.discard();
+                return Ok(());
+            }
+            let index = writer.finish().map_err(io_error("writing a pack"))?;
+            let pack = Pack::open(&index).map_err(io_error("opening a new pack"))?;
+            self.store.pack_set().staged.push(Arc::new(pack));
+        }
+        Ok(())
+    }
 }
 
 impl Store {
     /// Creates an empty store in `path`, which must not exist yet.
     pub fn init(path: &Path) -> Result<Self> {
         fs::create_dir(path).map_err(io_error(format!("creating {}", path.display())))?;
-        for dir in ["objects", "tmp"] {
+        for dir in ["objects", "packs", "tmp"] {
             let dir = path.join(dir);
             fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
         }
@@ -131,7 +260,222 @@ impl Store {
             staging: Mutex::new(None),
             staged: Mutex::new(HashMap::new()),
             reused_blobs: Mutex::new(Vec::new()),
+            packs_dir: path.join("packs"),
+            packs: Mutex::new(PackSet::default()),
+            chunks: ChunkCache::default(),
+            doomed: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn pack_set(&self) -> std::sync::MutexGuard<'_, PackSet> {
+        self.packs.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Lists `packs/` again if it changed since it was last listed, such as
+    /// when another process fetched.
+    fn refresh_packs(&self, set: &mut PackSet) {
+        let stamp = fs::metadata(&self.packs_dir)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if set.listed && set.stamp == stamp {
+            return;
+        }
+        set.listed = true;
+        set.stamp = stamp;
+        let Ok(entries) = fs::read_dir(&self.packs_dir) else {
+            set.stored.clear();
+            return;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .collect();
+        found.sort();
+        let mut stored = Vec::with_capacity(found.len());
+        for index_path in found {
+            if let Some(known) = set.stored.iter().find(|pack| pack.index_path == index_path) {
+                stored.push(known.clone());
+            } else if let Ok(pack) = Pack::open(&index_path) {
+                // A pack that can't be opened is reported by `butter
+                // verify` through the objects it's missing.
+                stored.push(Arc::new(pack));
+            }
+        }
+        for gone in &set.stored {
+            if !stored.iter().any(|pack| Arc::ptr_eq(pack, gone)) {
+                self.chunks.forget(&gone.name);
+            }
+        }
+        set.stored = stored;
+    }
+
+    /// Where a packed object is, among staged and stored packs.
+    fn find_packed(&self, id: &ObjectId) -> Result<Option<(Arc<Pack>, Location)>> {
+        let mut set = self.pack_set();
+        let search = |set: &PackSet| -> Result<Option<(Arc<Pack>, Location)>> {
+            for pack in set.staged.iter().chain(set.stored.iter()) {
+                if let Some(location) = pack
+                    .find(id)
+                    .map_err(io_error(format!("reading {}", pack.index_path.display())))?
+                {
+                    return Ok(Some((pack.clone(), location)));
+                }
+            }
+            Ok(None)
+        };
+        if set.listed
+            && let Some(found) = search(&set)?
+        {
+            return Ok(Some(found));
+        }
+        // Not in a pack known so far: another process may have added one.
+        let before = set.stamp;
+        let listed = set.listed;
+        self.refresh_packs(&mut set);
+        if listed && set.stamp == before {
+            return Ok(None);
+        }
+        search(&set)
+    }
+
+    /// The kind byte and body of a packed object, or `None` if no pack
+    /// holds it. A doomed object counts as gone.
+    fn read_packed(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
+        if self.is_doomed(id) {
+            return Ok(None);
+        }
+        let Some((pack, location)) = self.find_packed(id)? else {
+            return Ok(None);
+        };
+        let context = || format!("reading {}", pack.pack_path.display());
+        let chunk = self
+            .chunks
+            .chunk(&pack, &location)
+            .map_err(io_error(context()))?;
+        let object = local_pack::slice(&chunk, &location).map_err(io_error(context()))?;
+        Ok(Some(object.to_vec()))
+    }
+
+    fn is_doomed(&self, id: &ObjectId) -> bool {
+        let doomed = self.doomed.lock().unwrap_or_else(|err| err.into_inner());
+        !doomed.is_empty() && doomed.contains(id)
+    }
+
+    fn contains_packed(&self, id: &ObjectId) -> bool {
+        !self.is_doomed(id) && matches!(self.find_packed(id), Ok(Some(_)))
+    }
+
+    /// A key that sorts objects by where they're stored, so reading many
+    /// in this order reads each pack chunk once. Objects outside packs sort
+    /// first, in no particular order.
+    pub fn locality(&self, id: &ObjectId) -> (u64, u64, u32) {
+        match self.find_packed(id) {
+            Ok(Some((pack, location))) => {
+                let mut name = [0u8; 8];
+                let hash = blake3::hash(pack.name.as_bytes());
+                name.copy_from_slice(&hash.as_bytes()[..8]);
+                (
+                    u64::from_be_bytes(name).max(1),
+                    location.chunk_offset,
+                    location.inner_offset,
+                )
+            }
+            _ => (0, 0, 0),
+        }
+    }
+
+    /// Starts receiving objects from another machine.
+    pub fn receive(&self) -> Received<'_> {
+        let fresh = {
+            let mut set = self.pack_set();
+            self.refresh_packs(&mut set);
+            set.stored.is_empty() && set.staged.is_empty()
+        } && self.staged().is_empty()
+            && fs::read_dir(&self.objects_dir).is_ok_and(|mut entries| entries.next().is_none());
+        Received {
+            store: self,
+            fresh,
+            pending: Vec::new(),
+            pending_bytes: 0,
+            seen: crate::IdSet::default(),
+            writer: None,
+        }
+    }
+
+    /// Rewrites every pack holding an object in `gone` without it, durably,
+    /// and deletes the old packs.
+    fn drop_packed(&self, gone: &HashSet<ObjectId>) -> Result<()> {
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let stored: Vec<Arc<Pack>> = {
+            let mut set = self.pack_set();
+            self.refresh_packs(&mut set);
+            set.stored.clone()
+        };
+        for pack in stored {
+            let context = || format!("rewriting {}", pack.pack_path.display());
+            let mut affected = false;
+            for id in gone {
+                if pack.find(id).map_err(io_error(context()))?.is_some() {
+                    affected = true;
+                    break;
+                }
+            }
+            if !affected {
+                continue;
+            }
+            let staging = self.staging_dir()?;
+            let name = format!("pack-{}", random_suffix());
+            let rewritten = local_pack::rewrite_without(&pack, &self.chunks, &staging, &name, gone)
+                .map_err(io_error(context()))?;
+            if let Some(index) = rewritten {
+                self.install_pack(&index)?;
+            }
+            // The index goes first: a pack without one is never read.
+            for path in [&pack.index_path, &pack.pack_path] {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(io_error(context())(err)),
+                }
+            }
+            sync_dir(&self.packs_dir).map_err(io_error(context()))?;
+            self.chunks.forget(&pack.name);
+        }
+        let mut set = self.pack_set();
+        set.listed = false;
+        self.refresh_packs(&mut set);
+        Ok(())
+    }
+
+    /// Makes a pack written in the staging directory durable and moves it
+    /// into `packs/`.
+    fn install_pack(&self, staged_index: &Path) -> Result<PathBuf> {
+        let staged_pack = staged_index.with_extension("pack");
+        let context = || format!("storing {}", staged_pack.display());
+        for path in [&staged_pack, &staged_index.to_path_buf()] {
+            fs::File::open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(io_error(context()))?;
+        }
+        match fs::create_dir(&self.packs_dir) {
+            Ok(()) => {
+                if let Some(parent) = self.packs_dir.parent() {
+                    sync_dir(parent).map_err(io_error(context()))?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(io_error(context())(err)),
+        }
+        let name = |path: &Path| path.file_name().expect("pack files have names").to_owned();
+        let pack = self.packs_dir.join(name(&staged_pack));
+        let index = self.packs_dir.join(name(staged_index));
+        // The pack first: readers find a pack by its index.
+        fs::rename(&staged_pack, &pack).map_err(io_error(context()))?;
+        fs::rename(staged_index, &index).map_err(io_error(context()))?;
+        sync_dir(&self.packs_dir).map_err(io_error(context()))?;
+        Ok(index)
     }
 
     /// The blobs whose writes were skipped since the last call, because the
@@ -463,22 +807,55 @@ impl Store {
     /// Deletes a stored object of any kind, for garbage collection, which
     /// decides nothing refers to it. Returns its size on disk, or `None` if
     /// it was already gone.
+    ///
+    /// A packed object stops being readable at once, and leaves the disk
+    /// when [`Store::finish_deletions`] rewrites its pack.
     pub fn delete_unreferenced(&self, id: &ObjectId) -> Result<Option<u64>> {
+        let packed = if self.is_doomed(id) {
+            None
+        } else {
+            self.find_packed(id)?
+        };
+        let packed_size = packed.map(|(_, location)| {
+            self.doomed
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(*id);
+            packed_share(&location)
+        });
         let path = self.object_path(id);
         let size = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata.len(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(packed_size),
             Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
         };
         match fs::remove_file(&path) {
-            Ok(()) => Ok(Some(size)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(()) => Ok(Some(size + packed_size.unwrap_or(0))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(packed_size),
             Err(err) => Err(io_error(format!("removing object {id}"))(err)),
         }
     }
 
+    /// Rewrites the packs holding objects [`Store::delete_unreferenced`]
+    /// deleted, so they leave the disk, durably.
+    pub fn finish_deletions(&self) -> Result<()> {
+        let gone = std::mem::take(&mut *self.doomed.lock().unwrap_or_else(|err| err.into_inner()));
+        let result = self.drop_packed(&gone);
+        if result.is_err() {
+            // Still deleted as far as readers can tell; a retry rewrites.
+            self.doomed
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .extend(gone);
+        }
+        result
+    }
+
     /// Makes a deletion in the directory holding `id` durable.
     pub fn sync_object_dir(&self, id: &ObjectId) -> Result<()> {
+        if self.is_doomed(id) {
+            self.finish_deletions()?;
+        }
         let path = self.object_path(id);
         let dir = path.parent().expect("object paths have a parent");
         match sync_dir(dir) {
@@ -503,6 +880,9 @@ impl Store {
             }
             Err(StoreError::NotFound(_)) => return Ok(()),
             Err(err) => return Err(err),
+        }
+        if self.find_packed(id)?.is_some() {
+            self.drop_packed(&HashSet::from([*id]))?;
         }
         let path = self.object_path(id);
         match fs::remove_file(&path) {
@@ -530,6 +910,12 @@ impl Store {
     pub fn discard_staged(&self) {
         for (_, tmp) in self.staged().drain() {
             let _ = fs::remove_file(tmp);
+        }
+        let staged: Vec<Arc<Pack>> = std::mem::take(&mut self.pack_set().staged);
+        for pack in staged {
+            let _ = fs::remove_file(&pack.index_path);
+            let _ = fs::remove_file(&pack.pack_path);
+            self.chunks.forget(&pack.name);
         }
     }
 
@@ -582,7 +968,7 @@ impl Store {
     }
 
     pub fn contains(&self, id: &ObjectId) -> bool {
-        self.staged().contains_key(id) || self.object_path(id).exists()
+        self.staged().contains_key(id) || self.contains_packed(id) || self.object_path(id).exists()
     }
 
     pub fn write<T: StoredObject>(&self, object: &T) -> Result<ObjectId> {
@@ -681,7 +1067,9 @@ impl Store {
         if self.staged().contains_key(&id) {
             return Ok(id);
         }
-        if self.object_path(&id).exists() && self.check(&id).is_ok_and(|found| found == kind) {
+        if (self.contains_packed(&id) || self.object_path(&id).exists())
+            && self.check(&id).is_ok_and(|found| found == kind)
+        {
             self.note_reused(kind, id);
             return Ok(id);
         }
@@ -746,7 +1134,35 @@ impl Store {
                 }
             }
         }
+        let packs: Vec<Arc<Pack>> = {
+            let mut set = self.pack_set();
+            self.refresh_packs(&mut set);
+            set.stored.clone()
+        };
+        if !packs.is_empty() {
+            let mut seen: HashSet<ObjectId> = ids.iter().copied().collect();
+            for pack in packs {
+                let packed = pack
+                    .ids()
+                    .map_err(io_error(format!("reading {}", pack.index_path.display())))?;
+                for id in packed {
+                    if !self.is_doomed(&id) && seen.insert(id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
         Ok(ids)
+    }
+
+    /// How many local packs the store has, and their size on disk.
+    pub fn pack_stats(&self) -> (usize, u64) {
+        let mut set = self.pack_set();
+        self.refresh_packs(&mut set);
+        (
+            set.stored.len(),
+            set.stored.iter().map(|pack| pack.disk_bytes()).sum(),
+        )
     }
 
     /// How many bytes an object takes compressed, which is close to what it
@@ -757,12 +1173,16 @@ impl Store {
             .get(id)
             .cloned()
             .unwrap_or_else(|| self.object_path(id));
-        fs::metadata(&path)
-            .map(|metadata| metadata.len())
-            .map_err(|err| match err.kind() {
-                io::ErrorKind::NotFound => StoreError::NotFound(*id),
-                _ => io_error(format!("reading {}", path.display()))(err),
-            })
+        match fs::metadata(&path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match (self.is_doomed(id), self.find_packed(id)?) {
+                    (false, Some((_, location))) => Ok(packed_share(&location)),
+                    _ => Err(StoreError::NotFound(*id)),
+                }
+            }
+            Err(err) => Err(io_error(format!("reading {}", path.display()))(err)),
+        }
     }
 
     /// The kind of a stored object, from the first decompressed byte only,
@@ -774,15 +1194,17 @@ impl Store {
             .get(id)
             .cloned()
             .unwrap_or_else(|| self.object_path(id));
-        let file = fs::File::open(&path).map_err(|err| match err.kind() {
-            io::ErrorKind::NotFound => StoreError::NotFound(*id),
-            _ => io_error(format!("reading {}", path.display()))(err),
-        })?;
         let corrupt = |reason: String| StoreError::Corrupt { id: *id, reason };
         let mut tag = [0u8; 1];
-        zstd::Decoder::new(file)
-            .and_then(|mut decoder| decoder.read_exact(&mut tag))
-            .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
+        match fs::File::open(&path) {
+            Ok(file) => zstd::Decoder::new(file)
+                .and_then(|mut decoder| decoder.read_exact(&mut tag))
+                .map_err(|err| corrupt(format!("can't decompress: {err}")))?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                tag[0] = self.read_packed(id)?.ok_or(StoreError::NotFound(*id))?[0];
+            }
+            Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+        }
         ObjectKind::from_tag(tag[0])
             .ok_or_else(|| corrupt(format!("unknown object kind {}", tag[0])))
     }
@@ -791,15 +1213,20 @@ impl Store {
     /// and that it decodes. Returns its kind.
     pub fn check(&self, id: &ObjectId) -> Result<ObjectKind> {
         let path = self.object_path(id);
-        let compressed = fs::read(&path).map_err(|err| match err.kind() {
-            io::ErrorKind::NotFound => StoreError::NotFound(*id),
-            _ => io_error(format!("reading {}", path.display()))(err),
-        })?;
         let corrupt = |reason: String| StoreError::Corrupt { id: *id, reason };
-        let mut data = Vec::new();
-        zstd::Decoder::new(compressed.as_slice())
-            .and_then(|decoder| decoder.take(MAX_BLOB_SIZE + 2).read_to_end(&mut data))
-            .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
+        let data = match fs::read(&path) {
+            Ok(compressed) => {
+                let mut data = Vec::new();
+                zstd::Decoder::new(compressed.as_slice())
+                    .and_then(|decoder| decoder.take(MAX_BLOB_SIZE + 2).read_to_end(&mut data))
+                    .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
+                data
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.read_packed(id)?.ok_or(StoreError::NotFound(*id))?
+            }
+            Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+        };
         let (&tag, _) = data
             .split_first()
             .ok_or_else(|| corrupt("empty".to_owned()))?;
@@ -853,22 +1280,22 @@ impl Store {
             .get(id)
             .cloned()
             .unwrap_or_else(|| self.object_path(id));
-        // Decoded as it's read, so a large object is never read past `max`.
-        let file = match fs::File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::NotFound(*id));
-            }
-            Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
-        };
-
         let corrupt = |reason: String| StoreError::Corrupt { id: *id, reason };
         // The kind byte comes before the body.
         let limit = max + 1;
         let mut data = Vec::new();
-        zstd::Decoder::new(file)
-            .and_then(|decoder| decoder.take(limit + 1).read_to_end(&mut data))
-            .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
+        // Decoded as it's read, so a large object is never read past `max`.
+        match fs::File::open(&path) {
+            Ok(file) => {
+                zstd::Decoder::new(file)
+                    .and_then(|decoder| decoder.take(limit + 1).read_to_end(&mut data))
+                    .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                data = self.read_packed(id)?.ok_or(StoreError::NotFound(*id))?;
+            }
+            Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+        }
         if data.len() as u64 > limit {
             return Ok(None);
         }
@@ -895,6 +1322,7 @@ impl Store {
     /// Makes every object written since the last flush durable and moves it
     /// into place. Call this before recording anything that refers to them.
     pub fn flush(&self) -> Result<()> {
+        self.flush_packs()?;
         let staged: Vec<(ObjectId, PathBuf)> = self.staged().drain().collect();
         if staged.is_empty() {
             return Ok(());
@@ -911,6 +1339,28 @@ impl Store {
             }
         }
         result
+    }
+
+    /// Makes packs written since the last flush durable and moves them into
+    /// `packs/`.
+    fn flush_packs(&self) -> Result<()> {
+        loop {
+            let Some(pack) = self.pack_set().staged.first().cloned() else {
+                return Ok(());
+            };
+            let index = self.install_pack(&pack.index_path)?;
+            let installed =
+                Pack::open(&index).map_err(io_error(format!("opening {}", index.display())))?;
+            self.chunks.forget(&pack.name);
+            let mut set = self.pack_set();
+            set.staged.retain(|staged| !Arc::ptr_eq(staged, &pack));
+            set.stored.push(Arc::new(installed));
+            // Listed again on the next miss, which finds nothing new.
+            set.stamp = fs::metadata(&self.packs_dir)
+                .and_then(|meta| meta.modified())
+                .ok();
+            set.listed = true;
+        }
     }
 
     fn move_into_place(&self, staged: &[(ObjectId, PathBuf)]) -> Result<()> {
@@ -960,6 +1410,7 @@ impl Store {
     /// Deletes staging directories left by processes that stopped before
     /// flushing. Directories of running processes are left alone.
     pub fn remove_stray_files(&self) -> Result<()> {
+        self.remove_orphan_packs();
         let context = || format!("cleaning up {}", self.tmp_dir.display());
         let entries = fs::read_dir(&self.tmp_dir).map_err(io_error(context()))?;
         for entry in entries {
@@ -992,6 +1443,40 @@ impl Store {
         }
         Ok(())
     }
+}
+
+impl Store {
+    /// Deletes pack files in `packs/` that never got an index, left by a
+    /// process that stopped while moving a pack into place.
+    fn remove_orphan_packs(&self) {
+        let Ok(entries) = fs::read_dir(&self.packs_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "pack")
+                || path.with_extension("idx").exists()
+            {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > ORPHAN_PACK_GRACE);
+            if old {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// About how many bytes a packed object takes on disk: its share of its
+/// chunk can't be told without decompressing it, so this assumes the ratio
+/// source code usually gets.
+fn packed_share(location: &Location) -> u64 {
+    (u64::from(location.inner_len) / 4).max(1)
 }
 
 impl Drop for Store {
@@ -1240,6 +1725,188 @@ mod tests {
         store.flush().unwrap();
         assert_eq!(store.kind(&blob).unwrap(), ObjectKind::Blob);
         assert!(store.kind(&ObjectId::from_bytes([3; 32])).is_err());
+    }
+
+    /// Receives enough blobs to make a pack, and returns their IDs and
+    /// contents.
+    fn receive_many(store: &Store, tag: &str) -> Vec<(ObjectId, Vec<u8>)> {
+        let mut received = store.receive();
+        let mut objects = Vec::new();
+        for n in 0..(PACK_MIN_OBJECTS * 3) {
+            let body = format!("{tag} blob {n}\n").repeat(n % 50 + 1).into_bytes();
+            let id = received.add(ObjectKind::Blob, body.clone()).unwrap();
+            objects.push((id, body));
+        }
+        received.seal().unwrap();
+        objects
+    }
+
+    fn pack_files(dir: &Path) -> usize {
+        fs::read_dir(dir.join("store/packs"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn many_received_objects_go_into_one_pack() {
+        let (dir, store) = store();
+        let objects = receive_many(&store, "first");
+        // Readable once sealed, but not yet in packs/.
+        assert_eq!(pack_files(dir.path()), 0);
+        for (id, body) in &objects {
+            assert!(store.contains(id));
+            assert_eq!(&store.read_blob(id).unwrap(), body);
+        }
+        store.flush().unwrap();
+        assert_eq!(pack_files(dir.path()), 2, "a pack and its index");
+        assert!(
+            fs::read_dir(dir.path().join("store/objects"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "no object got a file of its own"
+        );
+
+        // Another process sees the pack, and everything checks out.
+        let reopened = Store::open(&dir.path().join("store"));
+        let mut listed = reopened.list().unwrap();
+        listed.sort();
+        let mut expected: Vec<ObjectId> = objects.iter().map(|(id, _)| *id).collect();
+        expected.sort();
+        assert_eq!(listed, expected);
+        for (id, body) in &objects {
+            assert_eq!(reopened.kind(id).unwrap(), ObjectKind::Blob);
+            assert_eq!(reopened.check(id).unwrap(), ObjectKind::Blob);
+            assert_eq!(&reopened.read_blob(id).unwrap(), body);
+            assert!(reopened.stored_size(id).unwrap() > 0);
+        }
+        let absent = ObjectId::hash(ObjectKind::Blob, b"absent");
+        assert!(!reopened.contains(&absent));
+        assert!(matches!(
+            reopened.read_blob(&absent),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            reopened.read::<crate::Tree>(&objects[0].0),
+            Err(StoreError::WrongKind { .. })
+        ));
+        assert_eq!(reopened.pack_stats().0, 1);
+
+        // A store that was open before the pack arrived finds it too.
+        let before = Store::open(&dir.path().join("store"));
+        assert!(before.contains(&objects[0].0));
+        let more = {
+            let writer = Store::open(&dir.path().join("store"));
+            let more = receive_many(&writer, "second");
+            writer.flush().unwrap();
+            more
+        };
+        assert_eq!(&before.read_blob(&more[0].0).unwrap(), &more[0].1);
+        assert_eq!(before.pack_stats().0, 2);
+    }
+
+    #[test]
+    fn a_few_received_objects_stay_loose() {
+        let (dir, store) = store();
+        let mut received = store.receive();
+        let id = received
+            .add(ObjectKind::Blob, b"only one".to_vec())
+            .unwrap();
+        received.seal().unwrap();
+        assert_eq!(store.read_blob(&id).unwrap(), b"only one");
+        store.flush().unwrap();
+        assert_eq!(pack_files(dir.path()), 0);
+        assert!(store.object_path(&id).exists());
+    }
+
+    #[test]
+    fn a_discarded_pack_leaves_nothing() {
+        let (dir, store) = store();
+        let objects = receive_many(&store, "dropped");
+        store.discard_staged();
+        assert!(!store.contains(&objects[0].0));
+        store.flush().unwrap();
+        assert_eq!(pack_files(dir.path()), 0);
+
+        // So does one that was never sealed.
+        let mut received = store.receive();
+        for n in 0..(PACK_MIN_OBJECTS * 2) {
+            received
+                .add(ObjectKind::Blob, format!("unsealed {n}").into_bytes())
+                .unwrap();
+        }
+        drop(received);
+        store.flush().unwrap();
+        assert_eq!(pack_files(dir.path()), 0);
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn packed_objects_can_be_deleted_and_removed() {
+        let (dir, store) = store();
+        let objects = receive_many(&store, "doomed");
+        store.flush().unwrap();
+        let before = store.pack_stats().1;
+
+        // Garbage collection: gone for readers at once, from disk when the
+        // deletions finish.
+        let (first, _) = &objects[0];
+        assert!(store.delete_unreferenced(first).unwrap().is_some());
+        assert!(!store.contains(first));
+        assert!(matches!(
+            store.read_blob(first),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(!store.list().unwrap().contains(first));
+        assert!(store.delete_unreferenced(first).unwrap().is_none());
+        store.finish_deletions().unwrap();
+        assert_eq!(pack_files(dir.path()), 2);
+        let reopened = Store::open(&dir.path().join("store"));
+        assert!(!reopened.contains(first));
+        assert_eq!(reopened.list().unwrap().len(), objects.len() - 1);
+
+        // A removal rewrites the pack right away.
+        let (second, _) = &objects[1];
+        store.remove_blob(second).unwrap();
+        assert!(!store.contains(second));
+        let reopened = Store::open(&dir.path().join("store"));
+        assert!(!reopened.contains(second));
+        for (id, body) in &objects[2..] {
+            assert_eq!(&reopened.read_blob(id).unwrap(), body);
+        }
+        assert!(reopened.pack_stats().1 <= before);
+
+        // Deleting everything deletes the pack.
+        for (id, _) in &objects[2..] {
+            store.delete_unreferenced(id).unwrap();
+        }
+        store.finish_deletions().unwrap();
+        assert_eq!(pack_files(dir.path()), 0);
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn receiving_repairs_and_reuses_what_is_stored() {
+        let (dir, store) = store();
+        let objects = receive_many(&store, "kept");
+        store.flush().unwrap();
+        // Receiving the same objects again stores nothing new.
+        let again = receive_many(&store, "kept");
+        store.flush().unwrap();
+        assert_eq!(again.len(), objects.len());
+        assert_eq!(pack_files(dir.path()), 2);
+
+        // A damaged loose copy is replaced by a received one.
+        let id = store.write_blob(b"precious").unwrap();
+        store.flush().unwrap();
+        fs::write(store.object_path(&id), b"damaged").unwrap();
+        let mut received = store.receive();
+        received
+            .add(ObjectKind::Blob, b"precious".to_vec())
+            .unwrap();
+        received.seal().unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.read_blob(&id).unwrap(), b"precious");
     }
 
     #[test]

@@ -39,6 +39,61 @@ impl ObjectId {
     }
 }
 
+/// Hashes object IDs for hash tables. An ID is already a hash of its
+/// object, so its first bytes are mixed with a seed that differs each run,
+/// which keeps someone who chooses objects from choosing their buckets.
+#[derive(Clone)]
+pub struct IdHashBuilder {
+    seed: u64,
+}
+
+impl Default for IdHashBuilder {
+    fn default() -> Self {
+        let mut seed = [0u8; 8];
+        getrandom::fill(&mut seed).expect("the operating system's random number generator failed");
+        IdHashBuilder {
+            seed: u64::from_ne_bytes(seed),
+        }
+    }
+}
+
+impl std::hash::BuildHasher for IdHashBuilder {
+    type Hasher = IdHasher;
+
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher {
+            seed: self.seed,
+            value: 0,
+        }
+    }
+}
+
+pub struct IdHasher {
+    seed: u64,
+    value: u64,
+}
+
+impl std::hash::Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut first = [0u8; 8];
+        let taken = bytes.len().min(8);
+        first[..taken].copy_from_slice(&bytes[..taken]);
+        self.value = (u64::from_le_bytes(first) ^ self.seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    // An array's length says nothing an ID's bytes don't.
+    fn write_usize(&mut self, _: usize) {}
+
+    fn finish(&self) -> u64 {
+        self.value ^ (self.value >> 32)
+    }
+}
+
+/// A map keyed by object IDs.
+pub type IdMap<V> = std::collections::HashMap<ObjectId, V, IdHashBuilder>;
+/// A set of object IDs.
+pub type IdSet = std::collections::HashSet<ObjectId, IdHashBuilder>;
+
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
