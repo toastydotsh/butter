@@ -450,12 +450,30 @@ fn push_unlocked(
     // what an interrupted split push already uploaded.
     let new_targets: Vec<ObjectId> = updates.iter().filter_map(|(_, _, new)| *new).collect();
     let asking = crate::trace::span("push: ask what the host has");
-    let mut known_commits = ancestors(repo, remote_marks.values())?;
+    // Usually what's pushed was built on one of the remote's bookmarks,
+    // and that bookmark is all of the remote's history that matters. With
+    // work still owed from an earlier push, all of it is read.
+    let owes = load_state(repo, remote, &url)
+        .map(|state| !state.uploads.is_empty() || !state.pending.is_empty())
+        .unwrap_or(true);
+    let met = if owes {
+        None
+    } else {
+        where_history_meets(repo, &new_targets, &remote_marks)?
+    };
+    let mut known_commits = match &met {
+        Some(met) => met.clone(),
+        None => ancestors(repo, remote_marks.values())?,
+    };
     let mut uploads = resume_uploads(repo, remote, &url, client, &new_targets, &known_commits)?;
     known_commits.extend(ancestors(repo, uploads.iter().map(|(_, id)| id))?);
     let mut known_objects = HashSet::new();
-    for target in remote_marks
-        .values()
+    let known_targets: Vec<&ObjectId> = match &met {
+        Some(met) => met.iter().collect(),
+        None => remote_marks.values().collect(),
+    };
+    for target in known_targets
+        .into_iter()
         .chain(uploads.iter().map(|(_, id)| id))
     {
         if repo.store().contains(target) {
@@ -1373,6 +1391,44 @@ pub(crate) fn ancestors<'a>(
         pending.extend(repo.read_commit(&id)?.parents);
     }
     Ok(seen)
+}
+
+/// The most commits [`where_history_meets`] reads before giving up.
+const MEETING_LIMIT: usize = 20_000;
+
+/// The remote's bookmarks that the history of `targets` runs into: where
+/// every path back from them ends, if each ends at one. Those commits are
+/// then all a push needs to know of what the remote has, which saves
+/// reading every commit behind every bookmark. `None` if a path reaches
+/// the root, as in a first push, or the history is very long; the caller
+/// then reads it all. A commit behind one of the remote's other bookmarks
+/// may be sent again this way, which a host takes.
+fn where_history_meets(
+    repo: &Repo,
+    targets: &[ObjectId],
+    remote_marks: &BTreeMap<String, ObjectId>,
+) -> Result<Option<HashSet<ObjectId>>> {
+    let published: HashSet<ObjectId> = remote_marks.values().copied().collect();
+    let mut met = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut pending: Vec<ObjectId> = targets.to_vec();
+    while let Some(id) = pending.pop() {
+        if id == ObjectId::ROOT {
+            return Ok(None);
+        }
+        if published.contains(&id) {
+            met.insert(id);
+            continue;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > MEETING_LIMIT {
+            return Ok(None);
+        }
+        pending.extend(repo.read_commit(&id)?.parents);
+    }
+    Ok(Some(met))
 }
 
 /// Every tree and blob in `tree`, added to `seen`.
