@@ -98,6 +98,10 @@ struct Bookmarks {
     bookmarks: StrictMap,
     #[serde(default)]
     default: Option<String>,
+    #[serde(default)]
+    releases: Option<String>,
+    #[serde(default)]
+    reviews: Option<String>,
 }
 
 /// A repository's bookmarks on a host.
@@ -106,6 +110,18 @@ pub struct HostBookmarks {
     pub bookmarks: BTreeMap<String, ObjectId>,
     /// The bookmark a clone checks out, if the host names one.
     pub default: Option<String>,
+    /// A value that changes whenever the host's releases do, if it sends
+    /// one.
+    pub releases: Option<String>,
+    /// A value that changes whenever the host's reviews do, if it sends
+    /// one.
+    pub reviews: Option<String>,
+}
+
+/// Whether `value` is one a host may send to say what it has: 1 to 64
+/// printable ASCII bytes without spaces.
+fn is_state_value(value: &str) -> bool {
+    (1..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// A JSON object of strings, refusing duplicate keys.
@@ -360,6 +376,10 @@ impl<'a> Client<'a> {
         Ok(HostBookmarks {
             bookmarks: parse_bookmarks(response.bookmarks)?,
             default: response.default,
+            // One that isn't as the protocol describes is as good as none:
+            // the client asks to find out.
+            releases: response.releases.filter(|value| is_state_value(value)),
+            reviews: response.reviews.filter(|value| is_state_value(value)),
         })
     }
 

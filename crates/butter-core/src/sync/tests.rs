@@ -302,6 +302,82 @@ fn walkdir(dir: &std::path::Path) -> usize {
 }
 
 #[test]
+fn a_fetch_with_nothing_to_ask_for_only_lists_bookmarks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    // No bookmarks to want and no changes to ask reviews for.
+    let script = Script::default().json(200, json!({"bookmarks": {}, "releases": "3-1797580000"}));
+    let fetched = fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(script.requests.borrow().len(), 1);
+    assert_eq!(fetched.releases_state.as_deref(), Some("3-1797580000"));
+
+    // A value that isn't as the protocol describes counts as none.
+    for bad in [json!(""), json!("has space"), json!("x".repeat(65))] {
+        let script = Script::default().json(200, json!({"bookmarks": {}, "releases": bad}));
+        let fetched = fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+        assert_eq!(fetched.releases_state, None);
+    }
+}
+
+#[test]
+fn reviews_are_asked_for_again_only_when_the_host_says_they_changed() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let listed = |reviews: &str| {
+        let mut listed = bookmarks_json(&main);
+        listed["reviews"] = json!(reviews);
+        listed
+    };
+    let script = Script::default()
+        .json(200, listed("0"))
+        .pack(pack_of(&source, &main));
+    fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+
+    // Nothing new and the same reviews value: only the bookmarks are asked.
+    let script = Script::default().json(200, listed("0"));
+    fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(script.requests.borrow().len(), 1);
+
+    // A new value: the fetched change's reviews are asked for, once.
+    let empty = || PackWriter::new(Vec::new()).unwrap().finish().unwrap();
+    let script = Script::default().json(200, listed("1-5")).pack(empty());
+    fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    {
+        let requests = script.requests.borrow();
+        assert_eq!(requests.len(), 2);
+        let sent: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(sent["reviews_for"].as_array().unwrap().len(), 1);
+    }
+    let script = Script::default().json(200, listed("1-5"));
+    fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(script.requests.borrow().len(), 1);
+
+    // A host that sends no value is asked every time, as before.
+    let script = Script::default()
+        .json(200, bookmarks_json(&main))
+        .pack(empty());
+    fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(script.requests.borrow().len(), 2);
+}
+
+#[test]
+fn hints_are_kept_for_a_remote_until_its_url_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_with_origin(dir.path(), None);
+    assert_eq!(push::hints(&repo, "origin"), push::Hints::default());
+    let hints = push::Hints {
+        signs_in: true,
+        releases: Some("3-1797580000".to_owned()),
+        reviews: Some("9-1797580001".to_owned()),
+    };
+    push::remember(&repo, "origin", &hints).unwrap();
+    assert_eq!(push::hints(&repo, "origin"), hints);
+    assert_eq!(push::hints(&repo, "elsewhere"), push::Hints::default());
+}
+
+#[test]
 fn cloning_a_repository_with_no_bookmarks_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut repo = init_with_origin(dir.path(), None);

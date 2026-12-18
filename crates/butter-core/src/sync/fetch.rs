@@ -48,6 +48,9 @@ pub struct Fetched {
     pub reviews: usize,
     /// The bookmark the host names as its default, if any.
     pub default_bookmark: Option<String>,
+    /// What the host sent to say which releases it has, before any were
+    /// fetched.
+    pub releases_state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,17 +122,30 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         .into_iter()
         .take(MAX_HAVES)
         .collect();
-    let reviews_for = reviews_wanted(repo, &before)?;
+    // A host that says its reviews are as they were when this repository
+    // last had them all isn't asked about every fetched change again.
+    // Reviews of commits this fetch brings come with them either way.
+    let mut hints = super::push::hints(repo, remote);
+    let reviews_state = listed.reviews.clone();
+    let reviews_for = if reviews_state.is_some() && reviews_state == hints.reviews {
+        Vec::new()
+    } else {
+        reviews_wanted(repo, &before)?
+    };
 
     let mut fetched = Fetched {
         default_bookmark: listed.default,
+        releases_state: listed.releases,
         ..Fetched::default()
     };
-    // An empty want list still asks for reviews made since the last fetch.
-    let batches: Vec<&[ObjectId]> = if wants.is_empty() {
-        vec![&[]]
-    } else {
+    // An empty want list still asks for reviews made since the last fetch,
+    // unless there's nothing to ask about either.
+    let batches: Vec<&[ObjectId]> = if !wants.is_empty() {
         wants.chunks(MAX_WANTS).collect()
+    } else if reviews_for.is_empty() {
+        Vec::new()
+    } else {
+        vec![&[]]
     };
     for batch in batches {
         let _reading = crate::trace::span("fetch: receive pack");
@@ -211,6 +227,12 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         })?;
     } else {
         repo.store().flush()?;
+    }
+    if reviews_state.is_some() && reviews_state != hints.reviews {
+        hints.reviews = reviews_state;
+        // Only saves the next fetch a request, so failing to keep it is no
+        // reason to fail this one.
+        let _ = super::push::remember(repo, remote, &hints);
     }
     Ok(fetched)
 }

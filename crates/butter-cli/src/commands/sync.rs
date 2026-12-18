@@ -140,6 +140,9 @@ pub(crate) fn connect_for_reading<'a>(
     remote: &str,
     https: &'a Https,
 ) -> Result<Client<'a>> {
+    if push::hints(repo, remote).signs_in {
+        return connect(repo, remote, https, true);
+    }
     let client = connect(repo, remote, https, false)?;
     match client.bookmarks() {
         Err(butter_core::Error::Host { status: 401, .. }) => connect(repo, remote, https, true),
@@ -150,27 +153,59 @@ pub(crate) fn connect_for_reading<'a>(
 /// Fetches from `remote`, signing in only if the host asks: public
 /// repositories need no sign-in, and others answer 401.
 fn fetch_signing_in(repo: &mut Repo, remote: &str, https: &Https) -> Result<fetch::Fetched> {
-    let mut client = connect(repo, remote, https, false)?;
+    // A host that asked for a sign-in last time is signed in to first,
+    // which saves asking without one. If that can't be done, such as with
+    // no key at hand, the repository may be public by now.
+    let hints = push::hints(repo, remote);
+    let mut asked_to_sign_in = hints.signs_in;
+    let signed_in = if hints.signs_in {
+        connect(repo, remote, https, true).ok()
+    } else {
+        None
+    };
+    let mut client = match signed_in {
+        Some(client) => client,
+        None => connect(repo, remote, https, false)?,
+    };
     let fetched = match fetch::fetch(repo, remote, &client) {
         Err(butter_core::Error::Host { status: 401, .. }) => {
             client = connect(repo, remote, https, true)?;
+            asked_to_sign_in = true;
             fetch::fetch(repo, remote, &client)?
         }
         other => other?,
     };
     // The bookmarks are recorded by now, so a problem with releases only
-    // costs those.
-    let _releases = butter_core::trace::span("fetch: releases");
-    let releases = match butter_core::sync::releases::fetch(repo, remote, &client) {
-        Ok(releases) => releases,
-        Err(err) => {
-            eprintln!(
-                "warning: couldn't fetch releases from {}: {err}",
-                ui::printable(remote)
-            );
-            None
+    // costs those. A host that says its releases are as they were when
+    // they were last fetched isn't asked for them again.
+    // Read again: the fetch keeps what it learned about reviews there.
+    let mut hints = push::hints(repo, remote);
+    hints.signs_in = asked_to_sign_in;
+    let unchanged = fetched.releases_state.is_some() && fetched.releases_state == hints.releases;
+    let releases = if unchanged {
+        None
+    } else {
+        let _releases = butter_core::trace::span("fetch: releases");
+        match butter_core::sync::releases::fetch(repo, remote, &client) {
+            Ok(releases) => {
+                hints.releases = fetched.releases_state.clone();
+                releases
+            }
+            Err(err) => {
+                eprintln!(
+                    "warning: couldn't fetch releases from {}: {err}",
+                    ui::printable(remote)
+                );
+                None
+            }
         }
     };
+    if let Err(err) = push::remember(repo, remote, &hints) {
+        eprintln!(
+            "warning: couldn't note what {} said: {err}",
+            ui::printable(remote)
+        );
+    }
     if let Some(releases) = releases {
         for name in &releases.added {
             println!("Release {}: new", ui::printable(name));

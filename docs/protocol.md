@@ -290,7 +290,8 @@ a new session at most once a minute.
 `GET /butter/v1/bookmarks` returns every bookmark:
 
 ```json
-{"bookmarks": {"main": "3f2a...", "feature/parser": "9b01..."}, "default": "main"}
+{"bookmarks": {"main": "3f2a...", "feature/parser": "9b01..."}, "default": "main",
+ "releases": "12-1797580000", "reviews": "40-1797581234"}
 ```
 
 `default` is optional: the bookmark `butter clone` checks out, a valid
@@ -299,6 +300,20 @@ host MUST NOT name a `butter-upload/` bookmark; a client treats either as a
 bookmark that isn't there and fails, asking for one with `-b`, as it does
 when `default` is absent. A client rejects a `default` that isn't a valid
 name.
+
+`releases` is optional, from a host with the `releases` feature: 1 to 64
+printable ASCII bytes, without spaces, that change whenever the host's
+releases do, including when one gains a signature. It means nothing else. A
+client that listed the releases after last seeing this value, and has them,
+MAY skip listing them while the host still sends the same value; one that
+gets no value, or one that isn't as described, lists them as before.
+
+`reviews` is optional, in the same form: it changes whenever the host stores
+or removes a review of any change in the repository. A client that had
+every review of the changes its remote bookmarks reached when it last saw
+this value MAY send an empty `reviews_for` in its fetches while the host
+still sends the same value, and skip a fetch that would ask for nothing
+else. Reviews of commits a fetch brings come in its pack either way.
 
 A bookmark name is 1 to 255 bytes from `A`-`Z`, `a`-`z`, `0`-`9`, `.`, `_`,
 `-`, and `/`. It's split into components at `/`, and:

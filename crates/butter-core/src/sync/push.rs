@@ -81,6 +81,9 @@ struct SyncState {
     /// What the host said its releases were when they were last all
     /// fetched.
     releases: Option<String>,
+    /// What the host said its reviews were when this repository last had
+    /// every review of the commits it had fetched.
+    reviews: Option<String>,
 }
 
 /// What a remote's last fetch learned that saves the next one a request.
@@ -91,6 +94,9 @@ pub struct Hints {
     /// What the host said its releases were when they were last all
     /// fetched.
     pub releases: Option<String>,
+    /// What the host said its reviews were when this repository last had
+    /// every review of the commits it had fetched.
+    pub reviews: Option<String>,
 }
 
 /// The hints kept for `remote`. None are kept for a remote that's gone or
@@ -106,6 +112,7 @@ pub fn hints(repo: &Repo, remote: &str) -> Hints {
         Ok(state) => Hints {
             signs_in: state.signs_in,
             releases: state.releases,
+            reviews: state.reviews,
         },
         Err(_) => Hints::default(),
     }
@@ -122,6 +129,7 @@ pub fn remember(repo: &Repo, remote: &str, hints: &Hints) -> Result<()> {
     update_state(repo, remote, &base.url, |state| {
         state.signs_in = hints.signs_in;
         state.releases = hints.releases.clone();
+        state.reviews = hints.reviews.clone();
     })
 }
 
