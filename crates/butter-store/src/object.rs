@@ -142,7 +142,7 @@ pub fn names_match(name: &[u8], reserved: &str) -> bool {
 }
 
 /// Code points HFS+ drops when comparing names.
-fn is_hfs_ignorable(c: char) -> bool {
+pub fn is_hfs_ignorable(c: char) -> bool {
     matches!(
         c,
         '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'

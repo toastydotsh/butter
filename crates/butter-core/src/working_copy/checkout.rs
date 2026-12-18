@@ -337,9 +337,11 @@ fn name_collision(paths: &[Vec<u8>], folding: Folding) -> Option<(Vec<u8>, Vec<u
 }
 
 /// A name with what `folding` says folded away. Text is decomposed, its
-/// case folded by uppercasing and then lowercasing, which also matches
-/// `ß` with `ss` and `ς` with `σ` as full Unicode case folding does, and
-/// decomposed again, as Unicode's canonical caseless matching does. Names
+/// case folded by lowercasing, uppercasing, and lowercasing again, which
+/// also matches `ß` and `ẞ` with `ss` and `ς` with `σ` as full Unicode case
+/// folding does, and decomposed again, as Unicode's canonical caseless
+/// matching does. A case-insensitive fold also drops the code points HFS+
+/// ignores. Names
 /// that aren't UTF-8 fold only ASCII, marked apart, so two different
 /// invalid bytes never fold to the same name. Folding more than a
 /// filesystem does only refuses a checkout it could have made.
@@ -352,7 +354,13 @@ fn fold(name: &[u8], folding: Folding) -> Vec<u8> {
                 text = std::borrow::Cow::Owned(nfd.normalize(&text).into_owned());
             }
             if folding.case {
-                let folded = text.to_uppercase().to_lowercase();
+                let folded: String = text
+                    .to_lowercase()
+                    .to_uppercase()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| !butter_store::object::is_hfs_ignorable(*c))
+                    .collect();
                 text = std::borrow::Cow::Owned(match folding.normalization {
                     true => nfd.normalize(&folded).into_owned(),
                     false => folded,
@@ -682,6 +690,9 @@ mod tests {
         assert!(collision(&["\u{c9}t\u{e9}", "\u{e9}t\u{e9}"]));
         // Full case folding, beyond lowercasing.
         assert!(collision(&["stra\u{df}e", "STRASSE"]));
+        assert!(collision(&["STRA\u{1e9e}E", "stra\u{df}e"]));
+        assert!(collision(&["STRA\u{1e9e}E", "strasse"]));
+        assert!(collision(&["a\u{200c}b", "AB"]));
         assert!(collision(&[
             "\u{3c3}\u{3bf}\u{3c2}",
             "\u{3a3}\u{39f}\u{3a3}"
