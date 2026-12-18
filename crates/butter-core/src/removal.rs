@@ -613,6 +613,14 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             if !seen.insert(entry.id) {
                 continue;
             }
+            // Most edited files are in the commit where they were edited,
+            // which a look at that one path shows. Only one that isn't
+            // needs every file the commit has.
+            if crate::tree::lookup(repo.store(), tree, &change.path)?
+                .is_some_and(|file| file.id == entry.id)
+            {
+                continue;
+            }
             if kept.is_none() {
                 let files = crate::tree::flatten(repo.store(), tree)?;
                 kept = Some(files.values().map(|file| file.id).collect());
@@ -633,6 +641,9 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
 
     // Reading and scanning is most of the cost, and each file is separate.
     // Files found to hold a secret before aren't scanned again.
+    if candidates.is_empty() {
+        return Ok(scan);
+    }
     let scanner = repo.scanner();
     let mut cache = FindingsCache::load(repo, scanner);
     let results: Vec<Option<Vec<String>>> = candidates

@@ -113,6 +113,14 @@ impl<W: Write> PackWriter<W> {
             hasher: blake3::Hasher::new(),
         };
         writer.encoder.set_pledged_src_size(None)?;
+        // Still one frame: zstd compresses its blocks on several threads.
+        let threads = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        if threads > 1 {
+            writer.encoder.multithread(threads as u32)?;
+        }
         writer.write(MAGIC)?;
         Ok(writer)
     }

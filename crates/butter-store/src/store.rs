@@ -1248,6 +1248,12 @@ impl Store {
         T::decode(&body).map_err(|DecodeError(reason)| StoreError::Corrupt { id: *id, reason })
     }
 
+    /// Reads an object's encoded body, checked against its ID and kind but
+    /// not decoded.
+    pub fn read_encoded(&self, id: &ObjectId, kind: ObjectKind) -> Result<Vec<u8>> {
+        self.read_raw(id, kind)
+    }
+
     pub fn read_blob(&self, id: &ObjectId) -> Result<Vec<u8>> {
         self.read_raw(id, ObjectKind::Blob)
     }

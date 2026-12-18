@@ -331,23 +331,37 @@ impl Tree {
     /// the tree. The body must be one [`Tree::decode`] accepts; this skips
     /// its checks of names and order.
     pub fn references(body: &[u8]) -> Result<Vec<(ObjectId, EntryKind)>, DecodeError> {
+        let mut references = Vec::new();
+        Self::each_entry(body, |kind, _, id, _| references.push((id, kind)))?;
+        Ok(references)
+    }
+
+    /// Calls `visit` with each entry's kind, name, ID, and what a large
+    /// file's entry records, without building the tree. The body must be one [`Tree::decode`] accepts; this skips
+    /// its checks of names and order.
+    pub fn each_entry(
+        body: &[u8],
+        mut visit: impl FnMut(EntryKind, &[u8], ObjectId, Option<LargeMeta>),
+    ) -> Result<(), DecodeError> {
         let mut r = Reader::new(body);
         r.version(FORMAT_VERSION)?;
         let count = r.count(3 + ObjectId::LEN)?;
-        let mut references = Vec::with_capacity(count);
         for _ in 0..count {
             let kind = EntryKind::from_tag(r.u8()?)
                 .ok_or_else(|| DecodeError::new("unknown tree entry kind"))?;
-            r.bytes()?;
+            let name = r.bytes()?;
             let id = r.object_id()?;
-            if kind.is_large() {
-                r.varint()?;
-                r.array::<32>()?;
-            }
-            references.push((id, kind));
+            let large = if kind.is_large() {
+                Some(LargeMeta {
+                    size: r.varint()?,
+                    sha256: r.array()?,
+                })
+            } else {
+                None
+            };
+            visit(kind, name, id, large);
         }
-        r.finish()?;
-        Ok(references)
+        r.finish()
     }
 }
 

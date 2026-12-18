@@ -7,9 +7,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use butter_store::durable::{random_name, write_atomic};
-use butter_store::object::{EntryKind, ObjectKind, StoredObject};
+use butter_store::object::{EntryKind, ObjectKind};
 use butter_store::pack::PackWriter;
 use butter_store::{ChangeId, Commit, Event, EventKind, ObjectId, Tree};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -74,6 +75,54 @@ struct SyncState {
     /// Pushed commits whose reviews and timeline segments haven't all
     /// reached the host. The next push sends them.
     pending: Vec<String>,
+    /// Whether the host asked for a sign-in to read, so the next command
+    /// signs in before asking.
+    signs_in: bool,
+    /// What the host said its releases were when they were last all
+    /// fetched.
+    releases: Option<String>,
+}
+
+/// What a remote's last fetch learned that saves the next one a request.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Hints {
+    /// The host asked for a sign-in to read.
+    pub signs_in: bool,
+    /// What the host said its releases were when they were last all
+    /// fetched.
+    pub releases: Option<String>,
+}
+
+/// The hints kept for `remote`. None are kept for a remote that's gone or
+/// whose URL changed.
+pub fn hints(repo: &Repo, remote: &str) -> Hints {
+    let Ok(config) = super::remote::get(repo, remote) else {
+        return Hints::default();
+    };
+    let Ok(base) = super::remote::BaseUrl::parse(&config.url) else {
+        return Hints::default();
+    };
+    match load_state(repo, remote, &base.url) {
+        Ok(state) => Hints {
+            signs_in: state.signs_in,
+            releases: state.releases,
+        },
+        Err(_) => Hints::default(),
+    }
+}
+
+/// Keeps `hints` for `remote`, if they changed.
+pub fn remember(repo: &Repo, remote: &str, hints: &Hints) -> Result<()> {
+    if self::hints(repo, remote) == *hints {
+        return Ok(());
+    }
+    let config = super::remote::get(repo, remote)?;
+    let base = super::remote::BaseUrl::parse(&config.url)?;
+    let _lock = lock_state(repo, remote)?;
+    update_state(repo, remote, &base.url, |state| {
+        state.signs_in = hints.signs_in;
+        state.releases = hints.releases.clone();
+    })
 }
 
 /// Holds a remote's state lock while alive.
@@ -326,6 +375,7 @@ fn push_unlocked(
     if updates.is_empty() {
         return Err(Error::Sync("name at least one bookmark to push".to_owned()));
     }
+    let planning = crate::trace::span("push: plan");
     let limits = client.info()?.limits;
     let url = client.base.url.clone();
     remove_stale_packs(repo);
@@ -333,6 +383,7 @@ fn push_unlocked(
     // Commits and objects the remote has published, as last fetched, and
     // what an interrupted split push already uploaded.
     let new_targets: Vec<ObjectId> = updates.iter().filter_map(|(_, _, new)| *new).collect();
+    let asking = crate::trace::span("push: ask what the host has");
     let mut known_commits = ancestors(repo, remote_marks.values())?;
     let mut uploads = resume_uploads(repo, remote, &url, client, &new_targets, &known_commits)?;
     known_commits.extend(ancestors(repo, uploads.iter().map(|(_, id)| id))?);
@@ -346,8 +397,13 @@ fn push_unlocked(
             collect_tree(repo, &tree, &mut known_objects)?;
         }
     }
+    let finding = crate::trace::span("push: find commits");
+    drop(asking);
     let commits = commits_to_send(repo, &new_targets, &known_commits)?;
+    drop(finding);
+    let finding = crate::trace::span("push: find objects");
     let parts = plan_parts(repo, &commits, &known_objects)?;
+    drop(finding);
     // The host needs them before it accepts a push that refers to them.
     let large = super::large::large_files_in(repo, &commits, &known_objects)?;
     super::large::upload_for(repo, client, &large)?;
@@ -383,9 +439,12 @@ fn push_unlocked(
             with_extras.push((id, repo.read_commit(&id)?));
         }
     }
+    let finding = crate::trace::span("push: find reviews and timelines");
     let extras = plan_extras(repo, &state, &with_extras)?;
+    drop(finding);
     let reserve = header(&updates).to_string().len() as u64 + 4;
     let plan = plan_packs(&parts, &extras.items, &limits, reserve)?;
+    drop(planning);
     if !extras.items.is_empty() {
         // Before anything moves, so a crash after leaves them for the next
         // push.
@@ -689,6 +748,7 @@ fn send_pack(
     let path = repo.repo_dir().join(format!("push-{}.pack", random_name()));
     let result = (|| {
         let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
+        let writing = crate::trace::span("push: write pack");
         let mut writer = PackWriter::new(create_pack_file(&path)?).map_err(io)?;
         let objects = write_objects(repo, &mut writer, parts)?;
         let (mut reviews, mut segments) = (0, 0);
@@ -706,6 +766,7 @@ fn send_pack(
             }
         }
         writer.finish().map_err(io)?.sync_all().map_err(io)?;
+        drop(writing);
         let size = fs::metadata(&path)
             .map_err(io_error("reading the push pack"))?
             .len()
@@ -736,7 +797,9 @@ fn send_pack(
             let file = File::open(&path).map_err(io_error("reading the push pack"))?;
             Ok(Box::new(file))
         };
+        let sending = crate::trace::span("push: send and wait for the host");
         let answered = client.push(&header(updates), &open)?;
+        drop(sending);
         for (name, _, new) in updates {
             if answered.get(name) != new.as_ref() {
                 return Err(Error::Sync(format!(
@@ -763,8 +826,17 @@ fn send_pack(
 struct Part {
     id: ObjectId,
     parents: Vec<ObjectId>,
-    objects: Vec<(ObjectId, ObjectKind)>,
+    objects: Vec<PartObject>,
     size: u64,
+}
+
+/// An object a commit adds, and what orders it in a pack: the path it was
+/// first found at, and for a tree, how many levels of trees it holds.
+struct PartObject {
+    id: ObjectId,
+    kind: ObjectKind,
+    path: Vec<u8>,
+    height: u16,
 }
 
 /// The objects each commit adds, parents first: blobs and trees before the
@@ -775,37 +847,82 @@ fn plan_parts(
     commits: &[(ObjectId, Commit)],
     known: &HashSet<ObjectId>,
 ) -> Result<Vec<Part>> {
-    let mut sent = known.clone();
+    let mut sent: butter_store::IdSet = known.iter().copied().collect();
+    // Heights of the trees being sent; one the remote has holds nothing
+    // that must come first.
+    let mut heights: butter_store::IdMap<u16> = butter_store::IdMap::default();
     let mut parts = Vec::new();
     for (id, commit) in commits {
         let mut objects = Vec::new();
-        let mut stack: Vec<(ObjectId, bool)> = vec![(commit.tree, false)];
-        while let Some((tree_id, expanded)) = stack.pop() {
+        // A tree is visited twice: to queue what it holds, then, once those
+        // are placed, to place it after them.
+        let mut stack: Vec<(ObjectId, Vec<u8>, bool)> = vec![(commit.tree, Vec::new(), false)];
+        while let Some((tree_id, path, expanded)) = stack.pop() {
             if sent.contains(&tree_id) {
                 continue;
             }
+            let body = repo.store().read_encoded(&tree_id, ObjectKind::Tree)?;
+            let corrupt = |err: butter_store::DecodeError| {
+                Error::Damaged(format!("tree {tree_id} can't be read: {err}"))
+            };
             if expanded {
-                objects.push((tree_id, ObjectKind::Tree));
+                let mut height = 0u16;
+                Tree::each_entry(&body, |kind, _, entry, _| {
+                    if kind == EntryKind::Tree
+                        && let Some(below) = heights.get(&entry)
+                    {
+                        height = height.max(below.saturating_add(1));
+                    }
+                })
+                .map_err(corrupt)?;
+                heights.insert(tree_id, height);
+                objects.push(PartObject {
+                    id: tree_id,
+                    kind: ObjectKind::Tree,
+                    path,
+                    height,
+                });
                 sent.insert(tree_id);
                 continue;
             }
-            let tree: Tree = repo.store().read(&tree_id)?;
-            stack.push((tree_id, true));
-            for entry in tree.entries() {
-                if entry.kind == EntryKind::Tree {
-                    stack.push((entry.id, false));
-                } else if entry.kind.is_large() {
+            let mut below: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+            Tree::each_entry(&body, |kind, name, entry, _| {
+                let entry_path = || {
+                    let mut entry_path = Vec::with_capacity(path.len() + name.len() + 1);
+                    entry_path.extend_from_slice(&path);
+                    entry_path.push(b'/');
+                    entry_path.extend_from_slice(name);
+                    entry_path
+                };
+                if kind == EntryKind::Tree {
+                    if !sent.contains(&entry) {
+                        below.push((entry, entry_path()));
+                    }
+                } else if kind.is_large() {
                     // Uploaded apart, before the push.
-                } else if sent.insert(entry.id) {
-                    objects.push((entry.id, ObjectKind::Blob));
+                } else if sent.insert(entry) {
+                    objects.push(PartObject {
+                        id: entry,
+                        kind: ObjectKind::Blob,
+                        path: entry_path(),
+                        height: 0,
+                    });
                 }
-            }
+            })
+            .map_err(corrupt)?;
+            stack.push((tree_id, path, true));
+            stack.extend(below.into_iter().map(|(id, path)| (id, path, false)));
         }
-        objects.push((*id, ObjectKind::Commit));
+        objects.push(PartObject {
+            id: *id,
+            kind: ObjectKind::Commit,
+            path: Vec::new(),
+            height: 0,
+        });
         sent.insert(*id);
         let mut size = 0;
-        for (object, _) in &objects {
-            size += repo.store().stored_size(object)?;
+        for object in &objects {
+            size += repo.store().stored_size(&object.id)?;
         }
         parts.push(Part {
             id: *id,
@@ -1034,21 +1151,51 @@ fn tips(parts: &[Part], group: &[usize]) -> Vec<ObjectId> {
 }
 
 /// Writes the objects of `parts`, in order.
+/// How many objects are read at once, to be written in order.
+const WRITE_BATCH: usize = 4096;
+
+/// Writes the parts' objects in an order that compresses well and keeps
+/// every object after what it refers to: blobs by path, so a file's
+/// versions sit together, newest first; then trees from the leaves up, by
+/// path; then commits, parents first.
 fn write_objects(repo: &Repo, writer: &mut PackWriter<File>, parts: &[&Part]) -> Result<usize> {
     let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
-    let mut written = 0;
-    for part in parts {
-        for (id, kind) in &part.objects {
-            let body = match kind {
-                ObjectKind::Blob => repo.read_blob(id)?,
-                ObjectKind::Tree => repo.store().read::<Tree>(id)?.encode(),
-                _ => repo.read_commit(id)?.encode(),
-            };
-            writer.object(*kind, &body).map_err(io)?;
-            written += 1;
+    let all = || {
+        parts
+            .iter()
+            .flat_map(|part| part.objects.iter())
+            .enumerate()
+    };
+    let mut blobs: Vec<(usize, &PartObject)> = all()
+        .filter(|(_, object)| object.kind == ObjectKind::Blob)
+        .collect();
+    blobs.sort_by(|(a_order, a), (b_order, b)| a.path.cmp(&b.path).then(b_order.cmp(a_order)));
+    let mut trees: Vec<(usize, &PartObject)> = all()
+        .filter(|(_, object)| object.kind == ObjectKind::Tree)
+        .collect();
+    trees.sort_by(|(a_order, a), (b_order, b)| {
+        a.height
+            .cmp(&b.height)
+            .then(a.path.cmp(&b.path))
+            .then(b_order.cmp(a_order))
+    });
+    let commits = all().filter(|(_, object)| object.kind == ObjectKind::Commit);
+    let ordered: Vec<&PartObject> = blobs
+        .into_iter()
+        .chain(trees)
+        .chain(commits)
+        .map(|(_, object)| object)
+        .collect();
+    for batch in ordered.chunks(WRITE_BATCH) {
+        let bodies: Vec<Vec<u8>> = batch
+            .par_iter()
+            .map(|object| Ok(repo.store().read_encoded(&object.id, object.kind)?))
+            .collect::<Result<_>>()?;
+        for (object, body) in batch.iter().zip(&bodies) {
+            writer.object(object.kind, body).map_err(io)?;
         }
     }
-    Ok(written)
+    Ok(ordered.len())
 }
 
 /// Creates a push pack file only you can read.
@@ -1287,7 +1434,12 @@ mod tests {
                 } else {
                     Vec::new()
                 },
-                objects: vec![(id(n), ObjectKind::Commit)],
+                objects: vec![PartObject {
+                    id: id(n),
+                    kind: ObjectKind::Commit,
+                    path: Vec::new(),
+                    height: 0,
+                }],
                 size: 1,
             })
             .collect()

@@ -26,24 +26,29 @@ pub(crate) fn large_files_in(
     commits: &[(ObjectId, Commit)],
     known: &HashSet<ObjectId>,
 ) -> Result<Vec<(ObjectId, LargeMeta)>> {
-    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut seen = butter_store::IdSet::default();
     let mut found = Vec::new();
     let mut pending: Vec<ObjectId> = commits.iter().map(|(_, commit)| commit.tree).collect();
     while let Some(id) = pending.pop() {
         if known.contains(&id) || !seen.insert(id) {
             continue;
         }
-        let tree: Tree = repo.store().read(&id)?;
-        for entry in tree.entries() {
-            if entry.kind == EntryKind::Tree {
-                pending.push(entry.id);
-            } else if let Some(meta) = entry.large
-                && !known.contains(&entry.id)
-                && seen.insert(entry.id)
+        // Read without building each tree: a push of a long history walks
+        // every tree it sends.
+        let body = repo
+            .store()
+            .read_encoded(&id, butter_store::object::ObjectKind::Tree)?;
+        Tree::each_entry(&body, |kind, _, entry, large| {
+            if kind == EntryKind::Tree {
+                pending.push(entry);
+            } else if let Some(meta) = large
+                && !known.contains(&entry)
+                && seen.insert(entry)
             {
-                found.push((entry.id, meta));
+                found.push((entry, meta));
             }
-        }
+        })
+        .map_err(|err| Error::Damaged(format!("tree {id} can't be read: {err}")))?;
     }
     Ok(found)
 }
