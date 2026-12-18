@@ -286,7 +286,7 @@ fn push_unlocked(
     if updates.is_empty() {
         return Err(Error::Sync("name at least one bookmark to push".to_owned()));
     }
-    let limits = client.info()?;
+    let limits = client.info()?.limits;
     let url = client.base.url.clone();
     remove_stale_packs(repo);
 

@@ -67,11 +67,42 @@ pub struct Limits {
 struct Info {
     protocol: u64,
     limits: Limits,
+    #[serde(default)]
+    features: Vec<String>,
 }
+
+/// What a host says about itself.
+#[derive(Debug, Clone)]
+pub struct HostInfo {
+    pub limits: Limits,
+    /// The optional features it supports, such as `releases`. Unknown ones
+    /// are kept, and ignored.
+    pub features: Vec<String>,
+}
+
+impl HostInfo {
+    pub fn supports(&self, feature: &str) -> bool {
+        self.features.iter().any(|supported| supported == feature)
+    }
+}
+
+/// The most optional features a host may list, and the longest name.
+const MAX_FEATURES: usize = 64;
+const MAX_FEATURE_LEN: usize = 64;
 
 #[derive(Deserialize)]
 struct Bookmarks {
     bookmarks: StrictMap,
+    #[serde(default)]
+    default: Option<String>,
+}
+
+/// A repository's bookmarks on a host.
+#[derive(Debug, Clone, Default)]
+pub struct HostBookmarks {
+    pub bookmarks: BTreeMap<String, ObjectId>,
+    /// The bookmark a clone checks out, if the host names one.
+    pub default: Option<String>,
 }
 
 /// A JSON object of strings, refusing duplicate keys.
@@ -274,7 +305,7 @@ impl<'a> Client<'a> {
     }
 
     /// The host's limits. Fails if it speaks another protocol version.
-    pub fn info(&self) -> Result<Limits> {
+    pub fn info(&self) -> Result<HostInfo> {
         let info: Info = self.json("GET", "/butter/v1/info", None)?;
         if info.protocol != 1 {
             return Err(Error::Sync(format!(
@@ -282,13 +313,43 @@ impl<'a> Client<'a> {
                 info.protocol
             )));
         }
-        Ok(info.limits)
+        let plain = |feature: &String| {
+            !feature.is_empty()
+                && feature.len() <= MAX_FEATURE_LEN
+                && feature
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if info.features.len() > MAX_FEATURES || !info.features.iter().all(plain) {
+            return Err(Error::Sync(
+                "the host lists features butter can't read".to_owned(),
+            ));
+        }
+        Ok(HostInfo {
+            limits: info.limits,
+            features: info.features,
+        })
     }
 
     /// Every bookmark on the host.
     pub fn bookmarks(&self) -> Result<BTreeMap<String, ObjectId>> {
+        Ok(self.bookmarks_and_default()?.bookmarks)
+    }
+
+    /// Every bookmark on the host, and the one it names as the default.
+    pub fn bookmarks_and_default(&self) -> Result<HostBookmarks> {
         let response: Bookmarks = self.json("GET", "/butter/v1/bookmarks", None)?;
-        parse_bookmarks(response.bookmarks)
+        if let Some(name) = &response.default
+            && !butter_store::object::is_valid_bookmark_name(name)
+        {
+            return Err(Error::Sync(
+                "the host's default bookmark isn't a valid bookmark name".to_owned(),
+            ));
+        }
+        Ok(HostBookmarks {
+            bookmarks: parse_bookmarks(response.bookmarks)?,
+            default: response.default,
+        })
     }
 
     /// Signs in with `key`, an OpenSSH public key line. `sign` makes an SSH

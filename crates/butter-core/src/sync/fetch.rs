@@ -46,6 +46,8 @@ pub struct Fetched {
     pub moved: Vec<Moved>,
     pub objects: usize,
     pub reviews: usize,
+    /// The bookmark the host names as its default, if any.
+    pub default_bookmark: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,8 +87,9 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         .unwrap_or(DEFAULT_MAX_FETCH_GIB);
     let mut budget = gib.saturating_mul(1 << 30);
     // Other people's split pushes in progress aren't anyone's work yet.
-    let bookmarks: BTreeMap<String, ObjectId> = client
-        .bookmarks()?
+    let listed = client.bookmarks_and_default()?;
+    let bookmarks: BTreeMap<String, ObjectId> = listed
+        .bookmarks
         .into_iter()
         .filter(|(name, _)| !name.starts_with(super::push::UPLOAD_PREFIX))
         .collect();
@@ -116,7 +119,10 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         .collect();
     let reviews_for = reviews_wanted(repo, &before)?;
 
-    let mut fetched = Fetched::default();
+    let mut fetched = Fetched {
+        default_bookmark: listed.default,
+        ..Fetched::default()
+    };
     // An empty want list still asks for reviews made since the last fetch.
     let batches: Vec<&[ObjectId]> = if wants.is_empty() {
         vec![&[]]
