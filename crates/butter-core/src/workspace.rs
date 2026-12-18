@@ -153,8 +153,15 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
         agent,
     };
     let own_name = repo.workspace_name().to_owned();
-    let created =
-        create_workspace_dir(&dir, repo.repo_dir(), name, commit_id, base_tree).and_then(|()| {
+    let created = create_workspace_dir(&dir, repo.repo_dir(), name, commit_id, base_tree)
+        .and_then(|()| {
+            // Checked before recording it, so a workspace whose files can't
+            // be written here, such as two names a filesystem that ignores
+            // case can't tell apart, leaves nothing behind.
+            let workspace_dir = dir.join(crate::repo::REPO_DIR);
+            working_copy::check_first_checkout(repo.store(), &dir, &workspace_dir, &base_tree)
+        })
+        .and_then(|()| {
             repo.transact(format!("add workspace {name}"), None, |view| {
                 if view.workspaces.contains_key(name) {
                     return Err(Error::WorkspaceExists(name.to_owned()));
@@ -185,6 +192,18 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
     let mut new_workspace = repo.open_other(name)?;
     working_copy::snapshot(&mut new_workspace)?;
     Ok(dir)
+}
+
+/// Whether `dir` holds nothing but its `.butter`.
+fn holds_only_butter(dir: &Path) -> Result<bool> {
+    let context = || format!("reading {}", dir.display());
+    for entry in fs::read_dir(dir).map_err(io_error(context()))? {
+        let entry = entry.map_err(io_error(context()))?;
+        if entry.file_name() != crate::repo::REPO_DIR {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether a commit has no description and no changes from its only parent.
@@ -249,8 +268,20 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
             Error::CantForget(format!("{name} is in use; try again when it's idle"))
         })?;
         // Record anything the workspace hasn't yet, so deleting the files
-        // loses nothing tracked.
-        working_copy::snapshot(&mut other)?;
+        // loses nothing tracked. One whose first checkout never finished has
+        // nothing to record, and finishing it may be what fails, so it's
+        // deleted only if nothing but butter's own files is there.
+        if working_copy::first_checkout_pending(&other)? {
+            if !holds_only_butter(&dir)? {
+                return Err(Error::CantForget(format!(
+                    "{name} never finished checking out its files, but {} holds files \
+                     butter didn't write; forget it without --delete, then look at them",
+                    dir.display()
+                )));
+            }
+        } else {
+            working_copy::snapshot(&mut other)?;
+        }
         held = Some(other);
         repo.reload()?;
     }

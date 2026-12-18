@@ -7,7 +7,7 @@ mod state;
 
 use butter_store::{Actor, Commit, Event, ObjectId, Operation, View};
 
-pub(crate) use checkout::CHECKOUT_TMP_DIR;
+pub(crate) use checkout::{CHECKOUT_TMP_DIR, check_first_checkout};
 pub use scan::{Skipped, write_tree};
 pub use state::{FileState, State, StateIndex};
 pub use state::{load_watch_token, save_watch_token};
@@ -451,6 +451,18 @@ fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
         .and_then(|commit_id| repo.read_commit(&commit_id))
         .and_then(|commit| timeline::record(repo, &commit.change_id, events));
     recorded.err().map(|err| err.to_string())
+}
+
+/// Whether the workspace's first checkout, into its empty directory, never
+/// finished, as when its files couldn't be written there. Then it has no
+/// files of its own to record.
+pub(crate) fn first_checkout_pending(repo: &Repo) -> Result<bool> {
+    let Some(journal) = Journal::load(repo.workspace_dir())? else {
+        return Ok(false);
+    };
+    let empty = crate::repo::empty_tree_id();
+    let state = State::load(repo.workspace_dir())?;
+    Ok(journal.from_tree == empty && state.tree_id == empty)
 }
 
 /// Updates the files on disk to match the view's working-copy commit. Call

@@ -490,3 +490,96 @@ fn butter_directories_are_private() {
     repo.butter(&["status"]);
     assert_eq!(mode(&repo.root.join(".butter")), 0o700);
 }
+
+/// A commit on `@` whose files can't be checked out anywhere: a symlink
+/// with an empty target. Returns it and its tree.
+fn unwritable_commit(repo: &TestRepo) -> (butter_store::ObjectId, butter_store::ObjectId) {
+    use butter_store::{ChangeId, Commit, EntryKind, Tree, TreeEntry};
+
+    let core = repo.open();
+    let target = core.store().write_blob(b"").unwrap();
+    let tree = Tree::new(vec![TreeEntry {
+        name: b"link".to_vec(),
+        kind: EntryKind::Symlink,
+        id: target,
+    }])
+    .unwrap();
+    let tree_id = core.store().write(&tree).unwrap();
+    let commit = Commit {
+        tree: tree_id,
+        parents: vec![core.working_copy_commit_id().unwrap()],
+        change_id: ChangeId::random(),
+        author: core.signature(),
+        committer: core.signature(),
+        description: "unwritable".to_owned(),
+    };
+    let commit_id = core.store().write(&commit).unwrap();
+    core.store().flush().unwrap();
+    (commit_id, tree_id)
+}
+
+#[test]
+fn an_add_that_cant_check_out_its_files_leaves_nothing_behind() {
+    let repo = TestRepo::new();
+    let (commit, _) = unwritable_commit(&repo);
+    let mut core =
+        butter_core::Repo::open(&repo.root, Some(&repo.global_config()), &mut || {}).unwrap();
+    butter_core::bookmark::set(&mut core, "unwritable", commit).unwrap();
+    drop(core);
+    let error = repo.butter_fails(&["workspace", "add", "agent", "-r", "unwritable"]);
+    assert!(error.contains("invalid symlink target"), "{error}");
+
+    let list = repo.butter(&["workspace", "list"]);
+    assert!(!list.contains("agent"), "{list}");
+    let workspaces = repo.home.join(".butter/workspaces");
+    let left: Vec<_> = fs::read_dir(&workspaces)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|repo_dir| fs::read_dir(repo_dir.path()).unwrap().flatten())
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    // And the name is free again.
+    repo.butter(&["workspace", "add", "agent"]);
+}
+
+#[test]
+fn forget_deletes_a_workspace_whose_first_checkout_never_finished() {
+    let repo = TestRepo::new();
+    let (_, tree) = unwritable_commit(&repo);
+    for extra in [true, false] {
+        repo.butter(&["workspace", "add", "agent"]);
+        let dir = PathBuf::from(repo.butter(&["w", "path", "agent"]).trim_end());
+        // As if its first checkout, of files it can't write, had stopped.
+        let workspace_dir = dir.join(".butter");
+        let core = butter_core::Repo::open_for_reading(&dir, Some(&repo.global_config())).unwrap();
+        let commit = core.working_copy_commit_id().unwrap();
+        let empty = butter_store::Tree::empty_id();
+        butter_core::working_copy::State::new(commit, empty)
+            .save(&workspace_dir)
+            .unwrap();
+        let mut journal = vec![1];
+        for id in [empty, tree, commit] {
+            journal.extend_from_slice(id.as_bytes());
+        }
+        fs::write(workspace_dir.join("working_copy/checkout"), journal).unwrap();
+        assert!(
+            repo.butter_fails(&["status", "-R", dir.to_str().unwrap()])
+                .contains("symlink")
+        );
+
+        if extra {
+            fs::write(dir.join("notes.txt"), "written by hand").unwrap();
+            let error = repo.butter_fails(&["workspace", "forget", "agent", "--delete"]);
+            assert!(error.contains("didn't write"), "{error}");
+            assert!(dir.join("notes.txt").exists());
+            repo.butter(&["workspace", "forget", "agent"]);
+            fs::remove_dir_all(&dir).unwrap();
+        } else {
+            repo.butter(&["workspace", "forget", "agent", "--delete"]);
+            assert!(!dir.exists());
+        }
+        assert!(!repo.butter(&["workspace", "list"]).contains("agent"));
+    }
+}

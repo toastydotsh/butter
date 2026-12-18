@@ -71,20 +71,7 @@ pub(crate) fn checkout(
 ) -> Result<BTreeMap<Vec<u8>, FileState>> {
     let changes = diff_trees(store, from, to)?;
     let root_dir = Root::open(root, repo_dir)?;
-    let tmp_path = repo_dir.join(CHECKOUT_TMP_DIR);
-    match std::fs::create_dir(&tmp_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => {
-            return Err(checkout_error(
-                tmp_path.as_os_str().as_bytes(),
-                "create",
-                err,
-            ));
-        }
-    }
-    let tmp_dir = rustix::fs::open(&tmp_path, DIR_FLAGS, Mode::empty())
-        .map_err(|err| checkout_error(tmp_path.as_os_str().as_bytes(), "open", err))?;
+    let tmp_dir = open_tmp_dir(repo_dir)?;
 
     preflight(store, &root_dir, &tmp_dir, to, &changes, files, expect)?;
     let mut files = files.clone();
@@ -171,6 +158,49 @@ fn write_file(
         linked: stat.st_nlink > 1,
     };
     Ok((path.to_vec(), state))
+}
+
+/// Checks that `to` could be checked out into `root`, a new workspace's
+/// empty directory, without writing any of it, so a workspace that couldn't
+/// hold its files is never recorded.
+pub(crate) fn check_first_checkout(
+    store: &Store,
+    root: &Path,
+    repo_dir: &Path,
+    to: &ObjectId,
+) -> Result<()> {
+    let empty = butter_store::Tree::empty_id();
+    let changes = diff_trees(store, &empty, to)?;
+    let root_dir = Root::open(root, repo_dir)?;
+    let tmp_dir = open_tmp_dir(repo_dir)?;
+    let none = BTreeMap::new();
+    preflight(
+        store,
+        &root_dir,
+        &tmp_dir,
+        to,
+        &changes,
+        &none,
+        Expect::Tracked,
+    )
+}
+
+/// Opens the directory new files wait in, creating it if needed.
+fn open_tmp_dir(repo_dir: &Path) -> Result<OwnedFd> {
+    let tmp_path = repo_dir.join(CHECKOUT_TMP_DIR);
+    match std::fs::create_dir(&tmp_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(checkout_error(
+                tmp_path.as_os_str().as_bytes(),
+                "create",
+                err,
+            ));
+        }
+    }
+    rustix::fs::open(&tmp_path, DIR_FLAGS, Mode::empty())
+        .map_err(|err| checkout_error(tmp_path.as_os_str().as_bytes(), "open", err))
 }
 
 /// Checks everything that could make the checkout fail or lose data, before
