@@ -20,13 +20,15 @@ pub const FEATURE: &str = "releases";
 pub struct FetchedReleases {
     /// Releases recorded here for the first time, by name.
     pub added: Vec<String>,
-    /// Releases here that the host has signed by a trusted reviewer since,
+    /// Releases here, without a trusted signature, that the host has signed
+    /// by a trusted reviewer since,
     /// which now carry that signature.
     pub signed: Vec<String>,
     /// Releases the host has under a name a different release has here,
     /// which are left as they are here.
     pub differing: Vec<Differing>,
-    /// Records the host sent that aren't valid, which are ignored.
+    /// Records the host sent that aren't valid, or whose commit it didn't
+    /// send, which are ignored.
     pub invalid: usize,
 }
 
@@ -92,18 +94,18 @@ pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Option<Fe
     for recorded in wanted {
         let name = recorded.release.name.clone();
         let commit = recorded.release.commit;
+        // One whose commit the host didn't send is left out, like an
+        // invalid record, and the rest are still recorded.
         if !matches!(repo.store().kind(&commit), Ok(ObjectKind::Commit)) {
-            return Err(Error::Sync(format!(
-                "release {name:?} on the host names {}, which isn't a commit it sent",
-                commit.to_hex()
-            )));
+            fetched.invalid += 1;
+            continue;
         }
         match release::get(repo, &name)? {
             Some(existing) if existing.file == recorded.file => {}
             // The same record, which a trusted reviewer has signed since.
             Some(existing)
                 if existing.release == recorded.release
-                    && existing.signature == Signature::Unsigned
+                    && !matches!(existing.signature, Signature::SignedBy(_))
                     && matches!(recorded.signature, Signature::SignedBy(_)) =>
             {
                 release::store(repo, &recorded, Existing::SignatureOk)?;

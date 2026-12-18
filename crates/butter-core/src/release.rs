@@ -235,9 +235,9 @@ pub(crate) enum Existing {
     Refuse,
     /// Leave an identical file alone, and refuse any other.
     SameOk,
-    /// Replace an unsigned release of the same record with this one, signed
-    /// by a trusted reviewer: the record never changes, but it can gain a
-    /// signature.
+    /// Replace a release of the same record without a trusted signature
+    /// with this one, signed by a trusted reviewer: the record never
+    /// changes, but it can gain a signature.
     SignatureOk,
 }
 
@@ -252,7 +252,7 @@ pub(crate) fn store(repo: &Repo, recorded: &Recorded, existing: Existing) -> Res
     if let Some(current) = get(repo, name)? {
         let gains_signature = existing == Existing::SignatureOk
             && current.release == recorded.release
-            && current.signature == Signature::Unsigned
+            && !matches!(current.signature, Signature::SignedBy(_))
             && matches!(recorded.signature, Signature::SignedBy(_));
         if existing != Existing::Refuse && current.file == recorded.file {
             return Ok(());
