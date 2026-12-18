@@ -152,10 +152,11 @@ One more field is optional:
 ```
 
 `features` lists the optional parts of this protocol the host supports,
-each 1 to 64 bytes of `a`-`z`, `0`-`9`, and `-`, at most 64 of them. A
-client uses a feature's endpoints only if it's listed, ignores names it
-doesn't know, and rejects a list that breaks these rules, so features can
-be added without a new protocol version.
+each 1 to 64 bytes of `a`-`z`, `0`-`9`, and `-`, at most 64 of them, each
+listed once. A client uses a feature's endpoints only if it's listed, and
+ignores names it doesn't know, so features can be added without a new
+protocol version. A client that reads the list rejects one that breaks
+these rules.
 
 A client applies its own limits to what it receives, whatever `info` says,
 since a hostile host chooses those values.
@@ -293,9 +294,11 @@ a new session at most once a minute.
 ```
 
 `default` is optional: the bookmark `butter clone` checks out, a valid
-bookmark name, which may name a bookmark the repository doesn't have; a
-client then says so, and without it asks which to check out. A client
-rejects a `default` that isn't a valid name.
+bookmark name. It may name a bookmark the repository doesn't have, and a
+host MUST NOT name a `butter-upload/` bookmark; a client treats either as a
+bookmark that isn't there and fails, asking for one with `-b`, as it does
+when `default` is absent. A client rejects a `default` that isn't a valid
+name.
 
 A bookmark name is 1 to 255 bytes from `A`-`Z`, `a`-`z`, `0`-`9`, `.`, `_`,
 `-`, and `/`. It's split into components at `/`, and:
