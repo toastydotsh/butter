@@ -181,6 +181,17 @@ impl Store {
         }
     }
 
+    /// Makes a deletion in the directory holding `id` durable.
+    pub fn sync_object_dir(&self, id: &ObjectId) -> Result<()> {
+        let path = self.object_path(id);
+        let dir = path.parent().expect("object paths have a parent");
+        match sync_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(io_error(format!("syncing {}", dir.display()))(err)),
+        }
+    }
+
     /// Deletes a stored blob for good, durably. Nothing visible may refer
     /// to it; the caller checks. Fails if it isn't a blob, and does nothing
     /// if it's already gone.

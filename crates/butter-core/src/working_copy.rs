@@ -449,11 +449,21 @@ fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
     // Edits name trees, so they're recorded under the operation lock, and
     // only if no `butter gc` ran since this command started, which could
     // have collected them.
-    let recorded = repo.lock_operations().and_then(|_lock| {
-        repo.check_not_collected()?;
+    let names_trees = events
+        .iter()
+        .any(|event| matches!(event.kind, butter_store::EventKind::Edit { .. }));
+    let record = || {
         let commit = repo.read_commit(&repo.working_copy_commit_id()?)?;
         timeline::record(repo, &commit.change_id, events)
-    });
+    };
+    let recorded = if names_trees {
+        repo.lock_operations().and_then(|_lock| {
+            repo.check_not_collected()?;
+            record()
+        })
+    } else {
+        record()
+    };
     recorded.err().map(|err| err.to_string())
 }
 

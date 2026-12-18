@@ -157,6 +157,16 @@ pub fn collect(repo: &mut Repo, keep: usize) -> Result<Collected> {
         forgot_history: forgets,
         ..Collected::default()
     };
+    // The horizon's parent goes first, durably, so once anything is deleted
+    // the log ends at the horizon, even if this stops partway and a later
+    // collection keeps more.
+    if forgets && let Some(older) = older {
+        if let Some(size) = repo.store().delete_unreferenced(&older)? {
+            collected.deleted_objects += 1;
+            collected.deleted_bytes += size;
+        }
+        repo.store().sync_object_dir(&older)?;
+    }
     for id in repo.store().list()? {
         if live.contains(&id) {
             continue;
@@ -366,6 +376,34 @@ mod tests {
         collect(&mut collector, MAX_KEPT).unwrap();
         let mut again = Repo::open(dir.path(), None, &mut || {}).unwrap();
         again.transact("recorded", None, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn a_collection_that_stopped_partway_can_be_finished_keeping_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        for n in 1..=8 {
+            record(&mut repo, n);
+        }
+        // As `collect(&mut repo, 3)` leaves things when stopped just after
+        // deleting the horizon's parent.
+        let log = crate::operation::log(&repo).unwrap();
+        let (horizon, horizon_op) = &log[2];
+        fs::write(
+            repo.repo_dir().join(HORIZON_FILE),
+            format!("{}\n", horizon.to_hex()),
+        )
+        .unwrap();
+        write_mark(repo.repo_dir(), "sweeping-abc").unwrap();
+        repo.store()
+            .delete_unreferenced(&horizon_op.parents[0])
+            .unwrap();
+
+        let collected = collect(&mut repo, MAX_KEPT).unwrap();
+        assert_eq!(collected.kept_operations, 3);
+        assert_eq!(crate::operation::log(&repo).unwrap().len(), 3);
+        assert!(crate::verify::verify(&repo).unwrap().problems.is_empty());
+        record(&mut repo, 9);
     }
 
     #[test]
