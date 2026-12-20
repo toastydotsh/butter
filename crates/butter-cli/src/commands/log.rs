@@ -9,12 +9,20 @@ use butter_store::ObjectId;
 
 use crate::ui;
 
-/// Show the commit history, newest first.
+/// How many commits `butter log` shows without `--limit` or `--all`.
+const DEFAULT_LIMIT: usize = 16;
+
+/// Show the commit history, newest first: the latest 16 commits, unless
+/// `--limit` or `--all` says otherwise.
 #[derive(clap::Args)]
 pub struct Args {
     /// Show at most this many commits.
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, conflicts_with = "all")]
     limit: Option<usize>,
+
+    /// Show every commit.
+    #[arg(long)]
+    all: bool,
 }
 
 /// The bookmarks pointing at `id`, local ones first, as ` main main@origin`.
@@ -52,7 +60,10 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let repo = ui::open_repo_to_read(global)?;
     let working_copy = repo.working_copy_commit_id()?;
     let commits = visible_commits(&repo)?;
-    let limit = args.limit.unwrap_or(usize::MAX);
+    let limit = match (args.all, args.limit) {
+        (true, _) => usize::MAX,
+        (false, limit) => limit.unwrap_or(DEFAULT_LIMIT),
+    };
     let grants = trust::grants(&repo, &trust::default_dir()?)?;
     let mut out = ui::stdout();
     let mut marked = false;
@@ -97,6 +108,12 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
         writeln!(out, "◆  {}", ui::commit_line(&repo, &ObjectId::ROOT)?)?;
     }
     out.flush()?;
+    if args.limit.is_none() && commits.len() > limit {
+        eprintln!(
+            "{} older commits not shown; butter log --all shows them",
+            commits.len() - limit
+        );
+    }
     match review::trust_root() {
         review::TrustRoot::Insecure(why) => {
             eprintln!("warning: no reviews or grants count: {why}");

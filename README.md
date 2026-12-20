@@ -64,7 +64,7 @@ shells to add integration and completions to.
 | `butter absorb [-r REV] [PATHS]` | Move each hunk into the commit below that wrote the lines it replaces |
 | `butter rebase [-r REV \| -s REV \| -b REV] -d REV` | Move a commit, a commit and its descendants, or a branch onto another commit |
 | `butter abandon [REV...]` | Drop commits; what's built on them goes onto their parents |
-| `butter log [-n N]` | Show the commit history |
+| `butter log [-n N \| --all]` | Show the commit history: the latest 16 commits, or all of them with `--all` |
 | `butter op log [-n N]` | Show the operation log |
 | `butter undo` | Undo the latest operation in this workspace; repeat to go further back |
 | `butter redo` | Redo the latest undo in this workspace |
