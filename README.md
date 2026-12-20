@@ -132,13 +132,14 @@ instead of the current directory.
 
 ### Agent timelines
 
-butter records what agents do in each change's timeline: your prompts, their
+butter records what agents do in each revision's timeline: your prompts, their
 tool calls (without the output), their replies, and the edits in between.
 `butter setup` adds the hooks for you. Or run `butter hook setup
 claude-code` (or `codex`, `opencode`, `pi`) and add
-what it prints to that tool's configuration. Then `butter timeline` shows
-the story behind a change. Timelines stay on your machine, and secrets found
-in them, such as API keys, are shown as `[auto-redacted: <rule>]`.
+what it prints to that tool's configuration. `butter timeline` shows the
+timeline (go figure) of a revision. Secrets found in them, such as API keys,
+are shown as `[auto-redacted: <rule>]`, and `butter push` sends timelines with
+those secrets already redacted.
 
 ### Reviews
 
