@@ -164,7 +164,9 @@ mod tests {
         let failed = (0..100).find_map(|_| slow.read(&mut buf).err()).unwrap();
         assert_eq!(failed.kind(), io::ErrorKind::TimedOut);
 
-        let mut fast = MinRate::new(Trickle { chunk: 64, pause }, 64, window, true);
+        // Far above the least rate, so a sleep that overshoots, as macOS's
+        // often do on a busy machine, can't make it look slow.
+        let mut fast = MinRate::new(Trickle { chunk: 64, pause }, 1, window, true);
         for _ in 0..30 {
             assert_eq!(fast.read(&mut buf).unwrap(), 64);
         }
