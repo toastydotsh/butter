@@ -22,7 +22,7 @@ env:
 jobs:
   lint:
     name: Format and Clippy
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -43,27 +43,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Blacksmith's runners are about twice as fast as GitHub's. Its
+          # macOS minutes cost far more, so macOS stays on GitHub's.
           - name: Linux
-            os: ubuntu-24.04
+            os: blacksmith-8vcpu-ubuntu-2404
           - name: macOS
             os: macos-15
           - name: Windows
-            os: windows-2025
+            os: blacksmith-8vcpu-windows-2025
             # The review signer is a polkit helper, which only Linux has.
             exclude: --exclude butter-signer
     steps:
       - uses: actions/checkout@v4
-      # Windows Defender scans every file a build writes; a Dev Drive is
-      # exempt, and much faster for Cargo's many small files.
-      - name: Set up a Dev Drive
-        if: runner.os == 'Windows'
-        uses: samypr100/setup-dev-drive@v3
-        with:
-          drive-size: 12GB
-          env-mapping: |
-            CARGO_HOME,{{ DEV_DRIVE }}/.cargo
-            RUSTUP_HOME,{{ DEV_DRIVE }}/.rustup
-            CARGO_TARGET_DIR,{{ DEV_DRIVE }}/target
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         uses: rui314/setup-mold@v1

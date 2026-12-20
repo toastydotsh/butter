@@ -44,13 +44,14 @@ jobs:
           # Linux builds link musl statically, so they run on any
           # distribution.
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
+            os: blacksmith-8vcpu-ubuntu-2404
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
+            os: blacksmith-8vcpu-ubuntu-2404-arm
           - target: aarch64-apple-darwin
             os: macos-15
           - target: x86_64-pc-windows-msvc
-            os: windows-2025
+            os: blacksmith-8vcpu-windows-2025
+          # Blacksmith has no Windows ARM runners.
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
     steps:
@@ -99,7 +100,7 @@ jobs:
     name: Publish
     needs: build
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     steps:
