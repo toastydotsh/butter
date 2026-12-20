@@ -1,0 +1,4 @@
+[profile.ci]
+# A few tests measure time, which a busy runner can stretch.
+retries = 2
+fail-fast = false
