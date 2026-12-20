@@ -431,6 +431,7 @@ fn adding_the_same_name_at_once_leaves_one_complete_workspace() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_symlinked_butter_directory_is_refused() {
     let repo = TestRepo::new();
     repo.write("keep.txt", "mine");
@@ -468,12 +469,14 @@ fn a_missing_workspace_directory_says_so() {
     );
 }
 
+#[cfg(unix)]
 fn mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
 #[test]
+#[cfg(unix)]
 fn butter_directories_are_private() {
     use std::os::unix::fs::PermissionsExt;
 

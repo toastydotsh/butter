@@ -9,7 +9,6 @@
 //! such as 1Password keep keys there and never in files.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -190,13 +189,13 @@ impl Signer {
             .context("making a directory to sign in")?;
         let write = |name: &str, text: &str| -> Result<PathBuf> {
             let path = dir.path().join(name);
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|mut file| file.write_all(text.as_bytes()))
-                .with_context(|| format!("writing {}", path.display()))?;
+            butter_core::sys::with_mode(
+                std::fs::OpenOptions::new().write(true).create_new(true),
+                0o600,
+            )
+            .open(&path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .with_context(|| format!("writing {}", path.display()))?;
             Ok(path)
         };
         let message = write("statement", statement)?;
@@ -295,7 +294,7 @@ pub fn agent_keys(sync: &SyncConfig) -> Vec<AgentKey> {
 
 impl Lookup {
     fn from_config(sync: &SyncConfig) -> Result<Lookup> {
-        let home = std::env::home_dir().context("can't find your home directory")?;
+        let home = butter_core::sys::home_dir().context("can't find your home directory")?;
         Ok(Lookup {
             agent: sync.agent.as_deref().map(|agent| expand_home(&home, agent)),
             ssh_add: PathBuf::from("ssh-add"),
@@ -532,7 +531,8 @@ fn printable_path(path: &Path) -> String {
     printable(&path.to_string_lossy())
 }
 
-#[cfg(test)]
+// These use file modes, symlinks, and shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

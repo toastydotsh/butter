@@ -123,12 +123,9 @@ fn edit_description(change: &ChangeId, text: String) -> Result<String> {
     ));
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
 
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = butter_core::sys::with_mode(options.write(true).create_new(true), 0o600)
             .open(&path)
             .with_context(|| format!("making {}", path.display()))?;
         file.write_all(text.as_bytes())

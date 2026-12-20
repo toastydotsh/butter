@@ -98,6 +98,7 @@ fn start(repo: &Repo) -> Result<()> {
 fn serve(repo: &Repo) -> Result<()> {
     // Its own session, so closing the terminal that started it doesn't
     // stop it.
+    #[cfg(unix)]
     let _ = rustix::process::setsid();
     let root = repo.root().to_owned();
     let global = global_config_path();

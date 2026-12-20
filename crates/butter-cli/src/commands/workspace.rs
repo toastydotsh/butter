@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 
 use anyhow::{Result, bail};
 use butter_core::revision::resolve;
@@ -103,7 +102,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
                 bail!("workspace {name} has a relative path, {}", path.display());
             }
             let mut out = ui::stdout();
-            out.write_all(path.as_os_str().as_bytes())?;
+            out.write_all(path.as_os_str().as_encoded_bytes())?;
             out.write_all(b"\n")?;
             out.flush()?;
             Ok(())

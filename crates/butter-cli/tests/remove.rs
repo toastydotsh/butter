@@ -137,6 +137,7 @@ fn a_missing_file_without_a_signed_removal_is_damage() {
 }
 
 #[test]
+#[cfg(unix)]
 fn remove_file_deletes_nothing_without_a_valid_signature() {
     use std::os::unix::fs::PermissionsExt;
 

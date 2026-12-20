@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use common::TestRepo;
@@ -48,6 +49,7 @@ fn shows_added_modified_and_deleted_files() {
 }
 
 #[test]
+#[cfg(unix)]
 fn shows_binary_files_and_mode_changes() {
     let repo = TestRepo::new();
     repo.write("script", "#!/bin/sh\n");

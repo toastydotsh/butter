@@ -1,3 +1,6 @@
+// The shell integration is for bash, zsh, fish, and nu on Unix.
+#![cfg(unix)]
+
 mod common;
 
 use std::fs;

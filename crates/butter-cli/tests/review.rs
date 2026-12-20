@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use butter_core::review::{self, test_support::SoftwareSecurityKey};
@@ -42,6 +43,7 @@ fn review_needs_a_configured_security_key() {
 }
 
 #[test]
+#[cfg(unix)]
 fn review_rejects_whatever_ssh_keygen_returns_unless_it_verifies() {
     let repo = TestRepo::new();
     repo.add_review_key();

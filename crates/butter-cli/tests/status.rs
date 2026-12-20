@@ -91,9 +91,10 @@ fn repository_option_resolves_parent_directories_for_real() {
     let missing = repo.butter_fails(&["-R", "does-not-exist", "status"]);
     assert!(missing.contains("can't use does-not-exist"), "{missing}");
 
-    let path = repo.butter(&["workspace", "path"]);
-    assert_eq!(
-        path.trim_end(),
-        repo.root.canonicalize().unwrap().to_str().unwrap()
-    );
+    let printed = repo.butter(&["workspace", "path"]);
+    let printed = std::path::PathBuf::from(printed.trim_end());
+    // Windows spells one directory several ways, such as with short names.
+    #[cfg(windows)]
+    let printed = printed.canonicalize().unwrap();
+    assert_eq!(printed, repo.root.canonicalize().unwrap());
 }

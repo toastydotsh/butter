@@ -5,10 +5,10 @@
 //! managers make, is changed where it is.
 
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use butter_core::sys::{set_mode, with_mode};
 
 use super::json::{Json, indent_of};
 use crate::commands::hook::Harness;
@@ -36,7 +36,7 @@ pub struct Env {
 
 impl Env {
     pub fn from_system() -> Result<Env> {
-        let home = std::env::home_dir().context("can't find your home directory")?;
+        let home = butter_core::sys::home_dir().context("can't find your home directory")?;
         let var = |name: &str| {
             std::env::var_os(name)
                 .filter(|value| !value.is_empty())
@@ -147,8 +147,8 @@ fn write_file(path: &Path, old: Option<&str>, contents: &str, ours: bool) -> Res
     };
     std::fs::create_dir_all(dir).with_context(unwritable)?;
     let mode = std::fs::metadata(&target)
-        .map(|metadata| metadata.permissions().mode() & 0o7777)
-        .ok();
+        .ok()
+        .and_then(|metadata| butter_core::sys::mode(&metadata));
     let mut file = tempfile::Builder::new()
         .prefix(".butter-setup-")
         .tempfile_in(dir)
@@ -156,11 +156,8 @@ fn write_file(path: &Path, old: Option<&str>, contents: &str, ours: bool) -> Res
     file.write_all(contents.as_bytes())
         .with_context(|| format!("writing {}", target.display()))?;
     // An existing file keeps its permissions; a new one gets the usual.
-    std::fs::set_permissions(
-        file.path(),
-        std::fs::Permissions::from_mode(mode.unwrap_or(0o644)),
-    )
-    .with_context(|| format!("writing {}", target.display()))?;
+    set_mode(file.path(), mode.unwrap_or(0o644))
+        .with_context(|| format!("writing {}", target.display()))?;
     file.as_file()
         .sync_all()
         .with_context(|| format!("writing {}", target.display()))?;
@@ -207,11 +204,11 @@ fn write_backup(path: &Path, old: &str, mode: u32) -> Result<PathBuf> {
             format!(".before-butter.{n}")
         };
         let backup = path.with_file_name(format!("{name}{suffix}"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&backup)
+        match with_mode(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            mode,
+        )
+        .open(&backup)
         {
             Ok(mut file) => {
                 file.write_all(old.as_bytes())
@@ -536,8 +533,11 @@ pub fn zsh_has_compinit(env: &Env) -> bool {
         .is_some_and(|text| text.contains("compinit") || text.contains("oh-my-zsh"))
 }
 
-#[cfg(test)]
+// These use file modes, symlinks, and shell scripts.
+#[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     pub(crate) fn env(dir: &Path) -> Env {

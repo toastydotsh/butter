@@ -1,5 +1,6 @@
 mod common;
 
+#[cfg(unix)]
 use std::process::Stdio;
 
 use butter_core::revision::resolve;
@@ -261,6 +262,7 @@ fn absorb_moves_each_hunk_to_the_commit_that_wrote_its_lines() {
 }
 
 #[test]
+#[cfg(unix)]
 fn describe_takes_the_description_from_an_editor_or_standard_input() {
     let repo = stack();
     let editor = repo.root.join("../editor.sh");

@@ -19,6 +19,8 @@ fn setup(repo: &TestRepo, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+// It sets up Unix shells and paths.
+#[cfg(unix)]
 fn flags_set_butter_up_without_asking() {
     let repo = TestRepo::empty();
     let args = [

@@ -254,6 +254,7 @@ fn long_tool_input_stays_valid_json() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_timeline_failure_never_fails_the_command() {
     use std::os::unix::fs::PermissionsExt;
 

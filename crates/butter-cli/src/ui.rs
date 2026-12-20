@@ -168,33 +168,30 @@ pub fn bytes(size: u64) -> String {
 /// paths in the repository, with `/` between components. Empty, meaning
 /// every path, if one of them is the repository's root.
 pub fn paths_in_repo(repo: &Repo, paths: &[String]) -> Result<Vec<Vec<u8>>> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
+    use std::path::{Component, PathBuf};
 
     let cwd = std::env::current_dir().context("finding the current directory")?;
     let mut found = Vec::new();
     for path in paths {
-        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
-        let joined = cwd.join(path);
-        for component in joined.components() {
+        // `..` is resolved by name, never past the root, without following
+        // symlinks.
+        let mut absolute = PathBuf::new();
+        for component in cwd.join(path).components() {
             match component {
                 Component::ParentDir => {
-                    parts.pop();
+                    absolute.pop();
                 }
-                Component::Normal(part) => parts.push(part),
-                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+                Component::CurDir => {}
+                other => absolute.push(other),
             }
         }
-        let absolute: std::path::PathBuf = std::iter::once(std::ffi::OsStr::new("/"))
-            .chain(parts)
-            .collect();
         let relative = absolute
             .strip_prefix(repo.root())
             .with_context(|| format!("{path} is outside the repository"))?;
         if relative.as_os_str().is_empty() {
             return Ok(Vec::new());
         }
-        found.push(relative.as_os_str().as_bytes().to_vec());
+        found.push(butter_core::sys::path_bytes(relative).into_owned());
     }
     Ok(found)
 }

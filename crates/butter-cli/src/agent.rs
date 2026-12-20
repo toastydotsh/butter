@@ -5,7 +5,6 @@
 //! doesn't handle works as before.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -36,9 +35,7 @@ fn take<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
 /// Sends one message to the agent at `socket` and returns its answer's
 /// type and contents.
 fn ask(socket: &Path, message: &[u8], timeout: Option<Duration>) -> Option<(u8, Vec<u8>)> {
-    let mut stream = UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(timeout).ok()?;
-    stream.set_write_timeout(timeout).ok()?;
+    let mut stream = connect(socket, timeout)?;
     let mut framed = Vec::with_capacity(message.len() + 4);
     string(&mut framed, message);
     stream.write_all(&framed).ok()?;
@@ -51,6 +48,25 @@ fn ask(socket: &Path, message: &[u8], timeout: Option<Duration>) -> Option<(u8, 
     let mut answer = vec![0u8; length];
     stream.read_exact(&mut answer).ok()?;
     Some((answer[0], answer[1..].to_vec()))
+}
+
+#[cfg(unix)]
+fn connect(socket: &Path, timeout: Option<Duration>) -> Option<impl Read + Write> {
+    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(timeout).ok()?;
+    stream.set_write_timeout(timeout).ok()?;
+    Some(stream)
+}
+
+/// Windows' OpenSSH agent listens on a named pipe, which opens as a file.
+/// A pipe has no timeouts.
+#[cfg(windows)]
+fn connect(socket: &Path, _timeout: Option<Duration>) -> Option<impl Read + Write> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(socket)
+        .ok()
 }
 
 fn base64(bytes: &[u8]) -> String {

@@ -533,6 +533,7 @@ mod tests {
         model.update(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
+    #[cfg(unix)]
     fn type_text(model: &mut Model, text: &str) {
         for c in text.chars() {
             press(model, KeyCode::Char(c));
@@ -602,6 +603,8 @@ mod tests {
     }
 
     #[test]
+    // The plan shows Unix paths.
+    #[cfg(unix)]
     fn answering_every_question_makes_a_plan() {
         let mut model = Model::new(&current());
         assert!(screen(&model).contains("What's your name?"));
@@ -724,6 +727,8 @@ mod tests {
     }
 
     #[test]
+    // The plan shows Unix paths.
+    #[cfg(unix)]
     fn many_keys_scroll_and_a_full_review_fits() {
         let mut current = current();
         current.agent_keys = (0..20)
