@@ -130,9 +130,6 @@ config.
 Every command takes `-R PATH` to work on the repository containing `PATH`
 instead of the current directory.
 
-A revision is `@`, `root`, or a prefix of a change ID (letters `k` to `z`) or
-commit ID (hex). Add `-` for its parent, so `@-` is the working copy's parent.
-
 butter ignores files matched by `.gitignore` and `.butterignore` files.
 
 ### Agent timelines
