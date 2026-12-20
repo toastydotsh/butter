@@ -1624,24 +1624,26 @@ fn signed_in<'a>(script: &'a Script, user: &str) -> Client<'a> {
     client
 }
 
-/// A timeline response with one segment of `events` by `user`.
-fn timeline_response(user: &str, events: &[butter_store::Event]) -> Vec<u8> {
-    let mut w = butter_store::encoding::Writer::default();
-    w.varint(1);
-    w.str("s1");
-    w.str(user);
-    w.i64(0);
-    w.varint(events.len() as u64);
-    for event in events {
-        let mut event = event.clone();
-        event.findings.clear();
-        w.bytes(&event.encode());
-    }
-    w.into_bytes()
+/// `info()`, with the host listing the `timeline-deletion` feature.
+fn info_deleting() -> Value {
+    let mut info = info();
+    info["features"] = json!(["timeline-deletion"]);
+    info
+}
+
+/// The URLs of the DELETE requests `script` was sent.
+fn deletes(script: &Script) -> Vec<String> {
+    script
+        .requests
+        .borrow()
+        .iter()
+        .filter(|request| request.method == "DELETE")
+        .map(|request| request.url.clone())
+        .collect()
 }
 
 #[test]
-fn a_reviewed_timeline_is_dropped_only_once_the_host_shows_all_of_it() {
+fn a_reviewed_timeline_is_deleted_from_the_host_and_kept_here() {
     use crate::review::{self, test_support::SoftwareSecurityKey};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1664,110 +1666,98 @@ fn a_reviewed_timeline_is_dropped_only_once_the_host_shows_all_of_it() {
     let main = repo.working_copy_commit_id().unwrap();
     bookmark::set(&mut repo, "main", main).unwrap();
     let change = repo.read_commit(&main).unwrap().change_id;
-    let total = timeline::events(&repo, &change).unwrap().len();
-    assert!(total > 0);
+    let local = timeline::events(&repo, &change).unwrap();
+    assert!(!local.is_empty());
+    let path = format!("/butter/v1/timelines/{}", change.to_letters());
 
-    let payload = review::payload(&repo, &main).unwrap();
-    let signature = key.sign(payload.encode().as_bytes(), true);
-    review::record(&repo, &payload, &signature).unwrap();
-
-    // The host says the push worked but has no timeline: nothing is dropped.
+    // Unreviewed, its timeline goes to the host.
     let script = Script::default()
-        .json(200, info())
-        .json(200, bookmarks_json(&main))
-        .json(404, json!({"error": {"code": "not_found", "message": ""}}));
+        .json(200, info_deleting())
+        .json(200, bookmarks_json(&main));
     let client = signed_in(&script, "mohammad");
     let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
-    assert_eq!((pushed.reviews, pushed.dropped_timelines), (1, 0));
-    assert_eq!(timeline::events(&repo, &change).unwrap().len(), total);
+    assert_eq!(pushed.segments, 1);
+    assert!(deletes(&script).is_empty());
 
-    // Filler events, however many, don't count.
-    let filler: Vec<_> = (0..total * 2)
-        .map(|_| timeline::edit_event(timeline::person(&repo), Tree::empty_id(), Tree::empty_id()))
-        .collect();
-    let script = Script::default()
-        .json(200, info())
-        .json(200, bookmarks_json(&main))
-        .raw(
-            200,
-            "application/x-butter-timeline",
-            timeline_response("mohammad", &filler),
-            false,
-        );
-    let client = signed_in(&script, "mohammad");
-    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
-    assert_eq!(pushed.dropped_timelines, 0);
-
-    // A host that fails to answer leaves the push successful.
-    let script = Script::default()
-        .json(200, info())
-        .json(200, bookmarks_json(&main))
-        .json(500, json!({"error": {"code": "internal", "message": ""}}));
-    let client = signed_in(&script, "mohammad");
-    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
-    assert_eq!(pushed.dropped_timelines, 0);
-
-    // An event redacted here after it was pushed keeps the timeline, which
-    // `butter redact --remote` needs, until the host's copy is redacted.
-    let mark = butter_store::Event {
-        time: crate::repo::now(),
-        actor: timeline::person(&repo),
-        kind: EventKind::Redaction {
-            event: 0,
-            statement: String::new(),
-        },
-        findings: Vec::new(),
+    let review = |repo: &Repo, commit: &ObjectId| {
+        let payload = review::payload(repo, commit).unwrap();
+        let signature = key.sign(payload.encode().as_bytes(), true);
+        review::record(repo, &payload, &signature).unwrap();
     };
-    timeline::record(&repo, &change, &[mark]).unwrap();
-    let local = timeline::events(&repo, &change).unwrap();
-    let script = Script::default()
-        .json(200, info())
-        .json(200, bookmarks_json(&main))
-        .raw(
-            200,
-            "application/x-butter-timeline",
-            timeline_response("mohammad", &local),
-            false,
-        );
-    let client = signed_in(&script, "mohammad");
-    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
-    assert_eq!(pushed.redacted_after_upload, [(change, 0)]);
-    assert_eq!(pushed.dropped_timelines, 0);
-    push::record_host_redaction(&repo, "origin", &base().url, &change, 0).unwrap();
+    review(&repo, &main);
 
-    // Once it shows every event from this user, the local copy goes.
-    let local = timeline::events(&repo, &change).unwrap();
+    // A host that can't delete keeps it, which the push says.
     let script = Script::default()
         .json(200, info())
+        .json(200, bookmarks_json(&main));
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!((pushed.reviews, pushed.segments), (1, 0));
+    assert_eq!((pushed.deleted_timelines, pushed.kept_timelines), (0, 1));
+
+    // A host that refuses leaves the push successful, and is asked again.
+    let script = Script::default()
+        .json(200, info_deleting())
         .json(200, bookmarks_json(&main))
-        .raw(
-            200,
-            "application/x-butter-timeline",
-            timeline_response("mohammad", &local),
-            false,
+        .json(
+            409,
+            json!({"error": {"code": "not_reviewed", "message": ""}}),
         );
     let client = signed_in(&script, "mohammad");
     let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
-    assert_eq!(pushed.dropped_timelines, 1);
-    assert!(timeline::events(&repo, &change).unwrap().is_empty());
+    assert_eq!(pushed.undeleted_timelines.len(), 1);
+    assert_eq!(deletes(&script), [base().url.clone() + &path]);
+
+    // Deleted from the host, kept here, and not asked for again.
+    let script = Script::default()
+        .json(200, info_deleting())
+        .json(200, bookmarks_json(&main))
+        .json(200, json!({}));
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!((pushed.segments, pushed.deleted_timelines), (0, 1));
+    assert!(pushed.undeleted_timelines.is_empty());
+    assert_eq!(timeline::events(&repo, &change).unwrap(), local);
+    let script = Script::default()
+        .json(200, info_deleting())
+        .json(200, bookmarks_json(&main));
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.deleted_timelines, 0);
+    assert!(deletes(&script).is_empty());
+
+    // Edited after its review, it's unreviewed: its new events go up, and
+    // are deleted once it's reviewed again.
+    std::fs::write(root.join("README"), "hello again").unwrap();
+    snapshot(&mut repo).unwrap();
+    let edited = repo.working_copy_commit_id().unwrap();
+    assert_eq!(repo.read_commit(&edited).unwrap().change_id, change);
+    bookmark::set(&mut repo, "main", edited).unwrap();
+    let script = Script::default()
+        .json(200, info_deleting())
+        .json(ECHO_PUSH, json!(null));
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!((pushed.segments, pushed.deleted_timelines), (1, 0));
+    review(&repo, &edited);
+    let script = Script::default()
+        .json(200, info_deleting())
+        .json(200, bookmarks_json(&edited))
+        .json(200, json!({}));
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!((pushed.segments, pushed.deleted_timelines), (0, 1));
 }
 
 #[test]
-fn a_push_warns_about_a_leftover_secret_file_and_keeps_its_timeline() {
-    use crate::review::{self, test_support::SoftwareSecurityKey};
-
+fn a_push_warns_about_a_leftover_secret_file_and_leaves_it_out() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
     std::fs::create_dir(&root).unwrap();
-    let key = SoftwareSecurityKey::new(11);
     let global = dir.path().join("butter.toml");
     std::fs::write(
         &global,
-        format!(
-            "[user]\nname = \"Mohammad\"\nemail = \"m@example.com\"\n\
-             [[review.reviewers]]\nname = \"Mohammad\"\nkey = {:?}\n",
-            key.public_key().to_openssh().unwrap()
-        ),
+        "[user]\nname = \"Mohammad\"\nemail = \"m@example.com\"\n",
     )
     .unwrap();
     let mut repo = init_with_origin(&root, Some(&global));
@@ -1780,21 +1770,10 @@ fn a_push_warns_about_a_leftover_secret_file_and_keeps_its_timeline() {
     let main = repo.working_copy_commit_id().unwrap();
     bookmark::set(&mut repo, "main", main).unwrap();
     let change = repo.read_commit(&main).unwrap().change_id;
-    let payload = review::payload(&repo, &main).unwrap();
-    let signature = key.sign(payload.encode().as_bytes(), true);
-    review::record(&repo, &payload, &signature).unwrap();
-
-    // The host shows every event, so the reviewed timeline could go.
     let local = timeline::events(&repo, &change).unwrap();
     let script = Script::default()
         .json(200, info())
-        .json(200, bookmarks_json(&main))
-        .raw(
-            200,
-            "application/x-butter-timeline",
-            timeline_response("mohammad", &local),
-            false,
-        );
+        .json(200, bookmarks_json(&main));
     let client = signed_in(&script, "mohammad");
     let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
     assert_eq!(pushed.leftovers.len(), 1, "{:?}", pushed.leftovers);
@@ -1803,7 +1782,6 @@ fn a_push_warns_about_a_leftover_secret_file_and_keeps_its_timeline() {
         (warned, leftover.path.as_slice()),
         (&change, b"secret.env".as_slice())
     );
-    assert_eq!(pushed.dropped_timelines, 0);
     assert_eq!(timeline::events(&repo, &change).unwrap(), local);
     // The file's contents never went to the host.
     let sent = script.requests.borrow();

@@ -19,7 +19,8 @@ A host keeps repositories. Each has:
 - **Bookmarks**: names pointing to commits, such as `main`.
 - **Reviews**: signed review attestations, as in format.md.
 - **Timelines**: what produced each change, uploaded in segments as changes
-  are pushed, and fetched only when someone asks.
+  are pushed, fetched only when someone asks, and deleted once the change is
+  reviewed.
 
 A client pushes bookmarks, sending the commits they point to and what goes
 with them, and fetches bookmarks, receiving the same, except timelines.
@@ -105,6 +106,7 @@ A failed request returns a 4xx or 5xx status and a JSON body:
 | 404 | `not_found` | It doesn't exist, isn't published, or the user may not read the repository. |
 | 409 | `stale_bookmark` | A bookmark's `old` value doesn't match. `bookmarks` maps each requested name to its current target or `null`. |
 | 409 | `missing_objects` | The push refers to objects or large files that are neither in it nor published. `missing` lists up to 100 of their IDs, of either. |
+| 409 | `not_reviewed` | The change has no review by a reviewer the host trusts. |
 | 413 | `too_large` | A limit was exceeded. |
 | 429 | `rate_limited` | Try again later; a `Retry-After` header SHOULD say when. |
 | 5xx | `internal` | The host failed. |
@@ -148,7 +150,7 @@ for every repository path, existing or not.
 One more field is optional:
 
 ```json
-{"features": ["releases", "large-files", "sync", "stripes"]}
+{"features": ["releases", "large-files", "sync", "stripes", "timeline-deletion"]}
 ```
 
 `features` lists the optional parts of this protocol the host supports,
@@ -740,7 +742,10 @@ its next push. One whose push the host refuses as `bad_pack`, `too_large`,
 ### Timeline segments
 
 A client uploads, for each pushed change it has a timeline for, the events
-it hasn't uploaded to this host before, as one segment. Events are redacted
+it hasn't uploaded to this host before, as one segment. It uploads nothing
+for a change whose pushed commit has a review the client trusts, since that
+timeline is to be deleted; with the `timeline-deletion` feature, it asks the
+host to delete it instead, as below. Events are redacted
 first: every finding is replaced by `[auto-redacted: <rule>]` in the text,
 and the findings list is empty, so no secret and no secret's position leaves
 the machine. A finding a reviewer unredacted keeps its text, and the segment
@@ -748,10 +753,11 @@ carries the signed unredaction event.
 
 A host keeps every segment it accepts, append-only, labeled with the user
 who uploaded it, and never replaces or removes one because of a later push;
-removing text takes a redaction. A host MUST keep the BLAKE3 hash of each
-segment's bytes as uploaded, and drop a new segment with the same hash from
-the same user for the same change, even after the stored copy has been
-redacted or scanned, so a retry can't bring removed text back. A host caps
+removing text takes a redaction, and removing a reviewed change's timeline
+takes a deletion. A host MUST keep the BLAKE3 hash of each segment's bytes as
+uploaded, and drop a new segment with the same hash from the same user for
+the same change, even after the stored copy has been redacted, scanned, or
+deleted, so a retry can't bring removed text back. A host caps
 each change's timeline, at no less than 1,000 segments and 64 MiB, and
 answers 413 `too_large` past it.
 
@@ -807,6 +813,34 @@ segment count times:
 
 Segments are in the order the host accepted them. Clients check every event
 as in a pack, apply their own size limits, and treat the text as untrusted.
+
+### Deleting a reviewed timeline
+
+Once a change is reviewed, its timeline has done its job, and prompts are
+more sensitive than code, so it leaves the host. The client that pushed it
+keeps its own copy.
+
+`DELETE /butter/v1/timelines/<change ID letters>`, with a session, on a host
+that lists the `timeline-deletion` feature. The host checks, in order:
+
+1. That the user may push, with a person's session: 403 `forbidden`.
+2. That the change is published: 404 `not_found`.
+3. That a published commit of the change has a review by a reviewer the
+   host trusts: 409 `not_reviewed`. Which reviewers a host trusts is its own
+   policy, as for unredactions.
+
+Then it removes every segment of the change, whoever uploaded it, for good,
+and answers `200` with `{}`. It answers the same when the change has no
+segments, so a client can retry. Afterwards the change's timeline answers
+404 `not_found`, and the host keeps each removed segment's hash, as above.
+
+A client sends the request after a push that published the change and its
+review succeeds, for each pushed change whose commit has a review the client
+trusts, unless it already deleted that change's timeline on this host and
+has uploaded nothing for it since. A client that hasn't fetched the review
+may still upload that change's events later; the next push by a client that
+has the review deletes them again. A failed request leaves the timeline on
+the host, and the client tries again on its next push.
 
 ### Redacting on the host
 

@@ -188,8 +188,8 @@ Timelines belong to changes, not commits, so rewording or snapshotting a
 commit keeps its timeline. Locally, each change's timeline is an append-only
 journal file outside the object store and the operation log. Prompts and tool
 input can hold secrets, so redacting an event must be able to rewrite the
-file and dropping a reviewed timeline must be able to delete it, which
-content-addressed objects referenced from old operations wouldn't allow. The
+file, which content-addressed objects referenced from old operations wouldn't
+allow. The
 form that sync pushes is built from the redacted journal. Recording an event
 isn't an operation, so undo and redo never touch timelines: a timeline is a
 record of what happened, including edits that were later undone. Each
@@ -417,17 +417,18 @@ agent_index = true
 A commit is unreviewed until a person signs a review attestation for it. The
 attestation names the reviewer, the commit, and the time.
 
-After review, the timeline is no longer needed for day-to-day work. Clients
-drop their local copy. The host keeps the full timeline if its retention
-policy allows, so people can still open it later.
+After review, the timeline is no longer needed for day-to-day work, and
+prompts are more sensitive than code, so it leaves the host: the next push
+asks the host to delete it, and stops uploading it. The client it was pushed
+from keeps its own copy, so the person who did the work can still open it.
 
 `butter blame` shows the reviewer for each line, for example "reviewed by
 Mohammad". That tells the team who to ask about the code.
 
 Agents can push unreviewed commits. Their timelines go with them, so any
 collaborator can review them. For example, Essam pushes unreviewed work,
-Mohammad reviews it, and Mohammad's attestation syncs back. Essam's client
-then drops its local copy of the timeline.
+Mohammad reviews it and pushes the review, and Mohammad's push deletes the
+timeline from the host. Essam's client keeps its copy.
 
 ### Edits after review
 
@@ -597,9 +598,8 @@ changed again, before anything was committed stays in the object store.
 Those files are never pushed, and nobody reviews them with the commit.
 `butter timeline` scans the files a change's edits added or changed whose
 contents its commit doesn't have, and warns about any with what may be a
-secret, and `butter push` does the same for the events it uploads. Push keeps a
-reviewed timeline it would otherwise drop while such a file is left, since
-only the timeline can name it. `butter remove-file <event> <path>` deletes
+secret, and `butter push` does the same for the events it uploads.
+`butter remove-file <event> <path>` deletes
 the file's contents, as a reviewer, and keeps a signed record of who did,
 so the timeline shows `[removed by <reviewer>]` and `butter verify` knows
 the gap is meant. The reviewer sees the contents' size and what the scanner
@@ -665,8 +665,9 @@ The toasty.sh host is written in Go from the spec, and the test vectors in
   reachable from its bookmarks, never by what it happens to store, so a
   push can't read objects it wasn't given.
 - **Timelines:** pushed as redacted, append-only segments per uploader, which
-  the host scans again; fetched only when someone asks. Reviewers can redact
-  on the host with a signed request.
+  the host scans again; fetched only when someone asks; deleted from the host
+  once the change is reviewed, while the client keeps its copy. Reviewers can
+  redact on the host with a signed request.
 - **Fetch:** records the host's bookmarks as `main@origin` and never moves
   your own bookmarks or working copies.
 
@@ -860,18 +861,16 @@ descendants, which nothing depends on, since sync uses bookmarks.
   counting for a record copied from another repository with the same
   reviewer. Either way they excuse only contents no visible commit holds.
 - A leftover file the scanner flags by mistake has no way to be marked as
-  not a secret, as `butter unredact` does for timeline text, so push keeps
-  its timeline until a reviewer removes the file.
+  not a secret, as `butter unredact` does for timeline text, so
+  `butter timeline` and `butter push` keep warning about it until a reviewer
+  removes the file.
 - `butter timeline` and `butter push` scan leftover files again each time,
   up to 1 MiB each, in parallel: 200 leftover versions of a 270 KB file take
   about 50 ms on 32 cores, and about 490 ms on one. Only files found to hold
   a secret are remembered, in `.butter/leftover_findings/`, per rule set, so
   they aren't scanned again; a cache of clean results anyone can write could
   hide a secret from the warnings. An edit to it can add a false warning,
-  which keeps push from dropping that timeline, but `butter remove-file`
-  scans the file again before a reviewer signs. Files left by a timeline that
-  push dropped stay in the store while operations kept for undo reach them;
-  `butter gc` deletes them once it forgets those operations.
+  but `butter remove-file` scans the file again before a reviewer signs.
 - `butter gc` refuses to run while a timeline journal has a damaged record,
   since what the unreadable records refer to can't be told.
 - `.butter/op_horizon`, where `butter gc` records the oldest operation it
@@ -994,15 +993,14 @@ descendants, which nothing depends on, since sync uses bookmarks.
 3. **Timelines and provenance.** Done: timeline events, harness hooks for
    Claude Code, Codex, OpenCode, and Pi, `butter timeline`, and the
    filesystem watcher.
-4. **Review.** In progress. Done: signed review attestations, the root-owned
+4. **Review.** Done: signed review attestations, the root-owned
    trust root, platform keychains, trust grants, and secret scanning with
    auto-redaction in `butter timeline`, custom secret rules, signing with
-   the system password, and redaction by reviewers. Left: dropping reviewed
-   timelines, which waits for sync so the host keeps the copy.
+   the system password, and redaction by reviewers.
 5. **Sync.** In progress. Done: the protocol spec and test vectors,
    bookmarks, `butter remote`, `fetch`, and `push`, SSH sign-in, and
-   dropping reviewed timelines once a host shows it has them, and
-   `butter redact --remote` for events already pushed, and splitting pushes
+   deleting reviewed timelines from the host while keeping the local copy,
+   and `butter redact --remote` for events already pushed, and splitting pushes
    larger than a host accepts. Left: a first run against the toasty.sh
    host. Converting to and from Git remains a separate tool.
 

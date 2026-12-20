@@ -1,7 +1,7 @@
 //! Pushing: sending bookmarks, and the commits, reviews, and timeline
 //! segments that go with them, to a remote.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,6 @@ use serde_json::json;
 
 use super::client::{Client, Limits};
 use super::fetch::remote_bookmarks;
-use super::redact::{event_key, is_mark};
 use crate::error::{Error, Result, io_error};
 use crate::repo::Repo;
 use crate::{redaction, review, timeline};
@@ -44,8 +43,14 @@ pub struct Pushed {
     pub objects: usize,
     pub reviews: usize,
     pub segments: usize,
-    /// Changes whose reviewed timelines were uploaded and dropped locally.
-    pub dropped_timelines: usize,
+    /// Reviewed changes whose timelines the host deleted.
+    pub deleted_timelines: usize,
+    /// Reviewed changes whose timelines the host didn't delete, and why.
+    /// The next push asks again.
+    pub undeleted_timelines: Vec<(ChangeId, String)>,
+    /// Reviewed changes this client uploaded timelines for that the host
+    /// keeps, since it can't delete timelines.
+    pub kept_timelines: usize,
     /// Events redacted locally after they were uploaded, which the host
     /// still has: (change, event).
     pub redacted_after_upload: Vec<(ChangeId, u64)>,
@@ -69,6 +74,9 @@ struct SyncState {
     attempted: BTreeMap<String, u64>,
     /// Events redacted on the host with `butter redact --remote`, by change.
     host_redacted: BTreeMap<String, Vec<u64>>,
+    /// Reviewed changes whose timelines the host deleted, by change ID
+    /// letters, and nothing was uploaded for since.
+    deleted: BTreeSet<String>,
     /// Upload bookmarks a split push made on the host and hasn't deleted,
     /// with the commits they point at.
     uploads: BTreeMap<String, String>,
@@ -320,41 +328,6 @@ pub fn forget_remote(repo: &Repo, remote: &str) -> Result<Vec<String>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(leftover),
         Err(err) => Err(io_error(format!("removing {}", path.display()))(err)),
     }
-}
-
-/// Removes `change` from every remote's upload state, once its local
-/// timeline is gone, so a new timeline for it starts from its first event.
-/// Takes each remote's lock in turn, so the caller must hold none: holding
-/// one while waiting for another could deadlock with a push elsewhere.
-fn forget_change_everywhere(repo: &Repo, letters: &str) -> Result<()> {
-    let dir = repo.repo_dir().join("sync");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
-            continue;
-        }
-        let Some(remote) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let _lock = lock_state(repo, remote)?;
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(mut state) = serde_json::from_slice::<SyncState>(&bytes) else {
-            continue;
-        };
-        let removed = state.uploaded.remove(letters).is_some()
-            | state.attempted.remove(letters).is_some()
-            | state.host_redacted.remove(letters).is_some();
-        if removed {
-            let bytes = serde_json::to_vec(&state).map_err(|err| Error::Sync(err.to_string()))?;
-            write_atomic(&path, &bytes).map_err(io_error(format!("writing {}", path.display())))?;
-        }
-    }
-    Ok(())
 }
 
 /// Pushes the bookmarks named `names` to `remote`. A name with no local
@@ -675,44 +648,51 @@ fn push_unlocked(
         }
     }
     update_state(repo, remote, &url, |state| state.pending = carried)?;
+    // Only now, with the reviews on the host, which deletes a timeline only
+    // once it has the change's review.
+    let deleting = crate::trace::span("push: delete reviewed timelines");
+    delete_reviewed_timelines(repo, remote, client, &extras.reviewed, &mut pushed)?;
+    drop(deleting);
     drop(lock);
-
-    // A change with an event that still needs redacting on the host keeps
-    // its timeline, which `butter redact --remote` needs to find the event,
-    // and so does one naming leftover files for `butter remove-file`.
-    let mut keep: Vec<ChangeId> = extras
-        .redacted_after_upload
-        .iter()
-        .map(|(change, _)| *change)
-        .collect();
-    keep.extend(&extras.with_leftovers);
-    let droppable: Vec<ChangeId> = extras
-        .changes
-        .iter()
-        .filter(|change| !keep.contains(change))
-        .copied()
-        .collect();
-    let dropping = crate::trace::span("push: drop reviewed timelines");
-    pushed.dropped_timelines = drop_reviewed_timelines(repo, remote, client, &droppable)?;
-    drop(dropping);
     pushed.updates = updates;
     Ok(pushed)
 }
 
-/// Whether `on_host` holds every event of `local`, in order, by what a host
-/// can't change: time, author, kind, and an edit's trees. A host may redact
-/// more text, which still matches. Redactions and unredactions are left
-/// out, since some stay local.
-fn host_has_all(local: &[Event], on_host: &[Event]) -> bool {
-    let mut host = on_host
+/// Asks the host to delete the timelines of the reviewed `changes`, except
+/// ones it already deleted. A refusal or failure leaves the timeline there,
+/// for the next push to ask again. The local timelines stay.
+fn delete_reviewed_timelines(
+    repo: &Repo,
+    remote: &str,
+    client: &Client,
+    changes: &[ChangeId],
+    pushed: &mut Pushed,
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let url = &client.base.url;
+    let state = load_state(repo, remote, url)?;
+    let wanted: Vec<&ChangeId> = changes
         .iter()
-        .filter(|event| !is_mark(event))
-        .map(event_key);
-    local
-        .iter()
-        .filter(|event| !is_mark(event))
-        .map(event_key)
-        .all(|wanted| host.any(|found| found == wanted))
+        .filter(|change| !state.deleted.contains(&change.to_letters()))
+        .collect();
+    if !client.info()?.supports("timeline-deletion") {
+        pushed.kept_timelines = wanted
+            .iter()
+            .filter(|change| state.uploaded.contains_key(&change.to_letters()))
+            .count();
+        return Ok(());
+    }
+    let mut deleted = Vec::new();
+    for change in wanted {
+        match client.delete_timeline(change) {
+            Ok(()) => deleted.push(change.to_letters()),
+            Err(err) => pushed.undeleted_timelines.push((*change, err.to_string())),
+        }
+    }
+    pushed.deleted_timelines = deleted.len();
+    update_state(repo, remote, url, |state| state.deleted.extend(deleted))
 }
 
 /// A push header for `updates`.
@@ -872,15 +852,19 @@ fn send_pack(
 
         // Before sending: if the answer is lost, the next push knows these
         // events may already be on the host.
-        let totals: Vec<(String, u64)> = extras
+        let totals: Vec<(String, u64, bool)> = extras
             .iter()
             .filter_map(|extra| match extra {
-                Extra::Segment { change, total, .. } => Some((change.to_letters(), *total)),
+                Extra::Segment {
+                    change,
+                    events,
+                    total,
+                } => Some((change.to_letters(), *total, !events.is_empty())),
                 Extra::Review(_) => None,
             })
             .collect();
         update_state(repo, remote, url, |state| {
-            for (letters, total) in &totals {
+            for (letters, total, _) in &totals {
                 state.attempted.insert(letters.clone(), *total);
             }
         })?;
@@ -902,10 +886,16 @@ fn send_pack(
             }
         }
         update_state(repo, remote, url, |state| {
-            for (letters, total) in &totals {
+            for (letters, total, sent) in &totals {
                 state.attempted.remove(letters);
                 if *total > 0 {
                     state.uploaded.insert(letters.clone(), *total);
+                }
+                // Events uploaded after the host deleted the timeline, for
+                // a change edited after its review, are deleted in turn
+                // once it's reviewed again.
+                if *sent {
+                    state.deleted.remove(letters);
                 }
             }
         })?;
@@ -1055,23 +1045,31 @@ impl Extra {
 
 struct Extras {
     items: Vec<Extra>,
-    changes: Vec<ChangeId>,
     redacted_after_upload: Vec<(ChangeId, u64)>,
     leftovers: Vec<(ChangeId, crate::removal::Leftover)>,
-    /// Changes whose timelines name leftover files with possible secrets.
-    with_leftovers: Vec<ChangeId>,
+    /// Changes whose pushed commit has a trusted review, whose timelines
+    /// aren't uploaded but deleted from the host.
+    reviewed: Vec<ChangeId>,
 }
 
 /// What one change adds to a push besides objects.
+#[derive(Default)]
 struct ChangeExtras {
-    change: ChangeId,
     segment: Option<Extra>,
     redacted_after_upload: Vec<(ChangeId, u64)>,
     leftovers: Vec<(ChangeId, crate::removal::Leftover)>,
-    has_leftovers: bool,
 }
 
-fn change_extras(repo: &Repo, state: &SyncState, commit: &Commit) -> Result<ChangeExtras> {
+fn change_extras(
+    repo: &Repo,
+    state: &SyncState,
+    commit: &Commit,
+    reviewed: bool,
+) -> Result<ChangeExtras> {
+    // A reviewed timeline isn't uploaded: the host deletes it.
+    if reviewed {
+        return Ok(ChangeExtras::default());
+    }
     let change = commit.change_id;
     let letters = change.to_letters();
     let start = state.uploaded.get(&letters).copied().unwrap_or(0);
@@ -1088,11 +1086,10 @@ fn change_extras(repo: &Repo, state: &SyncState, commit: &Commit) -> Result<Chan
         .map(|event| (change, event))
         .collect();
     // Its edits may have left files with secrets, which only the local
-    // timeline can name for `butter remove-file`, so it keeps that. Ones in
-    // events uploaded before were warned about then.
+    // timeline can name for `butter remove-file`. Ones in events uploaded
+    // before were warned about then.
     let local = timeline::events(repo, &change)?;
     let scan = crate::removal::scan_leftovers(repo, &local, &commit.tree)?;
-    let has_leftovers = !scan.leftovers.is_empty();
     let leftovers = scan
         .leftovers
         .into_iter()
@@ -1105,11 +1102,9 @@ fn change_extras(repo: &Repo, state: &SyncState, commit: &Commit) -> Result<Chan
         total,
     });
     Ok(ChangeExtras {
-        change,
         segment,
         redacted_after_upload,
         leftovers,
-        has_leftovers,
     })
 }
 
@@ -1117,21 +1112,26 @@ fn change_extras(repo: &Repo, state: &SyncState, commit: &Commit) -> Result<Chan
 fn plan_extras(repo: &Repo, state: &SyncState, commits: &[(ObjectId, Commit)]) -> Result<Extras> {
     let mut items = Vec::new();
     let mut seen_reviews = HashSet::new();
-    for (_, commit) in commits {
+    let mut reviewed_commits = HashSet::new();
+    for (id, commit) in commits {
         for file in review::files(repo, commit)? {
+            reviewed_commits.insert(*id);
             if seen_reviews.insert(file.clone()) {
                 items.push(Extra::Review(file));
             }
         }
     }
-    // The first commit of each change, in order.
-    let mut changes = Vec::new();
-    let mut firsts: Vec<&Commit> = Vec::new();
+    // The first commit of each change, in order, and whether it's reviewed.
+    let mut reviewed = Vec::new();
+    let mut firsts: Vec<(&Commit, bool)> = Vec::new();
     let mut seen_changes = HashSet::new();
-    for (_, commit) in commits {
+    for (id, commit) in commits {
         if seen_changes.insert(commit.change_id) {
-            changes.push(commit.change_id);
-            firsts.push(commit);
+            let is_reviewed = reviewed_commits.contains(id);
+            if is_reviewed {
+                reviewed.push(commit.change_id);
+            }
+            firsts.push((commit, is_reviewed));
         }
     }
     // Reading and scanning a timeline takes a third of a millisecond, and a
@@ -1149,7 +1149,7 @@ fn plan_extras(repo: &Repo, state: &SyncState, commits: &[(ObjectId, Commit)]) -
                 scope.spawn(move || {
                     group
                         .iter()
-                        .map(|commit| change_extras(repo, state, commit))
+                        .map(|(commit, reviewed)| change_extras(repo, state, commit, *reviewed))
                         .collect::<Result<Vec<_>>>()
                 })
             })
@@ -1161,23 +1161,18 @@ fn plan_extras(repo: &Repo, state: &SyncState, commits: &[(ObjectId, Commit)]) -
     });
     let mut redacted_after_upload = Vec::new();
     let mut leftovers = Vec::new();
-    let mut with_leftovers = Vec::new();
     for group in planned {
         for found in group? {
             redacted_after_upload.extend(found.redacted_after_upload);
-            if found.has_leftovers {
-                with_leftovers.push(found.change);
-            }
             leftovers.extend(found.leftovers);
             items.extend(found.segment);
         }
     }
     Ok(Extras {
         items,
-        changes,
         redacted_after_upload,
         leftovers,
-        with_leftovers,
+        reviewed,
     })
 }
 
@@ -1542,56 +1537,6 @@ fn segment(
         segment.push(shown);
     }
     Ok((segment, total, late))
-}
-
-/// Deletes the local timelines of `changes` that are reviewed and fully
-/// uploaded to `remote`, once the host confirms it has every event. Returns
-/// how many.
-fn drop_reviewed_timelines(
-    repo: &Repo,
-    remote: &str,
-    client: &Client,
-    changes: &[ChangeId],
-) -> Result<usize> {
-    // Only reviewed timelines are dropped, and most repositories have no
-    // reviews, which saves reading every commit.
-    if changes.is_empty() || !review::any(repo) {
-        return Ok(0);
-    }
-    let state = load_state(repo, remote, &client.base.url)?;
-    let commits = crate::revision::visible_commits(repo)?;
-    let mut dropped = 0;
-    for change in changes {
-        let letters = change.to_letters();
-        let total = timeline::events(repo, change)?.len() as u64;
-        if total == 0 || state.uploaded.get(&letters) != Some(&total) {
-            continue;
-        }
-        let reviewed = commits
-            .iter()
-            .filter(|(_, commit)| commit.change_id == *change)
-            .any(|(_, commit)| {
-                review::reviews(repo, commit).is_ok_and(|reviews| !reviews.is_empty())
-            });
-        if !reviewed {
-            continue;
-        }
-        // A host's word that a push worked isn't enough to delete anything:
-        // it must show every local event, in order. Failing to ask just
-        // keeps the timeline.
-        let Ok(on_host) = client.timeline_events_from_me(change) else {
-            continue;
-        };
-        let local = timeline::events(repo, change)?;
-        if !host_has_all(&local, &on_host) {
-            continue;
-        }
-        if timeline::forget_if_length(repo, change, total)? {
-            forget_change_everywhere(repo, &letters)?;
-            dropped += 1;
-        }
-    }
-    Ok(dropped)
 }
 
 #[cfg(test)]

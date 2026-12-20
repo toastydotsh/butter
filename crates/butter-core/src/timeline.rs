@@ -621,31 +621,6 @@ pub fn rewrite(
     Ok(())
 }
 
-/// Deletes a change's timeline, and any old copies of it, once a host
-/// keeps it, but only if it still has exactly `length` events, checked
-/// under the lock, so an event recorded meanwhile isn't lost. Returns
-/// whether it was deleted.
-pub fn forget_if_length(repo: &Repo, change: &ChangeId, length: u64) -> Result<bool> {
-    let path = journal_path(repo, change);
-    if !path.exists() {
-        return Ok(false);
-    }
-    // Locked, so an append in progress finishes first; appends that wait
-    // see the file is gone and start a new journal.
-    let (mut file, _) =
-        open_locked(&path).map_err(io_error(format!("locking {}", path.display())))?;
-    let mut existing = Vec::new();
-    file.read_to_end(&mut existing)
-        .map_err(io_error(format!("reading {}", path.display())))?;
-    if parse(&existing).0.len() as u64 != length {
-        return Ok(false);
-    }
-    fs::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
-    drop(file);
-    remove_copies(repo, change)?;
-    Ok(true)
-}
-
 /// Deletes the copies of a change's journal that hold old text: damaged
 /// journals kept for recovery, and temporary files left by a crash. Returns
 /// how many there were.

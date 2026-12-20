@@ -479,11 +479,24 @@ fn push_bookmarks(repo: &mut Repo, client: &Client, args: &PushArgs) -> Result<(
         "Sent {} objects, {} reviews, and {} timeline segments.",
         pushed.objects, pushed.reviews, pushed.segments
     );
-    if pushed.dropped_timelines > 0 {
+    let remote = ui::printable(&args.remote);
+    if pushed.deleted_timelines > 0 {
         println!(
-            "Dropped {} reviewed timelines here; {} keeps them.",
-            pushed.dropped_timelines,
-            ui::printable(&args.remote)
+            "Deleted {} reviewed timelines from {remote}; they're still here.",
+            pushed.deleted_timelines,
+        );
+    }
+    for (change, reason) in &pushed.undeleted_timelines {
+        eprintln!(
+            "warning: {remote} kept the timeline of reviewed change {}, and the next push asks \
+             again: {reason}",
+            &change.to_letters()[..8]
+        );
+    }
+    if pushed.kept_timelines > 0 {
+        eprintln!(
+            "warning: {remote} can't delete timelines, so it keeps {} reviewed ones you pushed",
+            pushed.kept_timelines
         );
     }
     for (change, leftover) in &pushed.leftovers {

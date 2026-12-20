@@ -1056,22 +1056,13 @@ impl<'a> Client<'a> {
             .ok_or_else(|| Error::Sync("the host sent a malformed timeline".to_owned()))
     }
 
-    /// The events of `change`'s timeline the host has from the user we
-    /// signed in as, in order. Used to confirm the host keeps a timeline
-    /// before dropping the local copy.
-    pub fn timeline_events_from_me(
-        &self,
-        change: &butter_store::ChangeId,
-    ) -> Result<Vec<butter_store::Event>> {
-        let Some(me) = self.user() else {
-            return Ok(Vec::new());
-        };
-        Ok(self
-            .timeline(change)?
-            .into_iter()
-            .filter(|segment| segment.user == me)
-            .flat_map(|segment| segment.events)
-            .collect())
+    /// Asks the host to delete `change`'s timeline, which it does once the
+    /// change is reviewed. Only for hosts that list the `timeline-deletion`
+    /// feature.
+    pub fn delete_timeline(&self, change: &butter_store::ChangeId) -> Result<()> {
+        let path = format!("/butter/v1/timelines/{}", change.to_letters());
+        let _: Value = self.json("DELETE", &path, None)?;
+        Ok(())
     }
 
     /// Asks the host to remove an event's text, with a reviewer's signed

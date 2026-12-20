@@ -191,8 +191,8 @@ Only the global config can set `agent` and `program`. A signer such as
 `op-ssh-sign` talks to its app, not to the agent, but a key named by its
 fingerprint, or chosen by default, is still looked up in the agent; give
 the key's text, or set `agent`, too. Fetching never moves
-your own bookmarks or working copies. Once a reviewed change's whole
-timeline is on the host, butter drops its local copy.
+your own bookmarks or working copies. Once a change is reviewed, the next
+push deletes its timeline from the host; your machine keeps its copy.
 
 ## Development
 
