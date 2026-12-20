@@ -483,3 +483,37 @@ fn a_secret_whole_after_a_cut_that_took_what_identified_it_is_never_shown() {
         "{json}"
     );
 }
+
+#[test]
+fn diff_shows_each_edit_with_secrets_redacted() {
+    let repo = TestRepo::new();
+    let cwd = repo.root.to_str().unwrap();
+    let token = "ghp_8xZq2Lm4Rt7Vw1Ny5Kb9Pc3Hd6Fj0Sg2Ue4A";
+    let tool = |path: &str| {
+        json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "Write",
+            "tool_input": {"file_path": path}
+        })
+    };
+    claude(
+        &repo,
+        json!({"cwd": cwd, "hook_event_name": "UserPromptSubmit", "prompt": "Add a greeting"}),
+    );
+    repo.write("hello.txt", "hello\n");
+    repo.write("token.txt", &format!("{token}\n"));
+    claude(&repo, tool("hello.txt"));
+    // The agent changes its greeting and deletes the token: the commit never
+    // has it, but the first edit does.
+    repo.write("hello.txt", "hello, world\n");
+    std::fs::remove_file(repo.root.join("token.txt")).unwrap();
+    claude(&repo, tool("hello.txt"));
+
+    let plain = repo.butter(&["timeline"]);
+    assert!(!plain.contains("+hello"), "{plain}");
+
+    let diff = repo.butter(&["timeline", "--diff"]);
+    assert!(!diff.contains(token), "{diff}");
+    assert!(diff.contains("    +[auto-redacted: github-pat]"), "{diff}");
+    assert!(diff.contains("    +hello\n"), "{diff}");
+    assert!(diff.contains("    -hello\n    +hello, world\n"), "{diff}");
+}

@@ -6,10 +6,11 @@ use butter_core::diff::diff_trees;
 use butter_core::redaction::{self, Marks, REDACTED_TEXT};
 use butter_core::removal;
 use butter_core::revision::resolve;
-use butter_core::timeline::{contributors, events, redact};
+use butter_core::timeline::{contributors, events, redact, redact_text};
 use butter_store::{Actor, Event, EventKind};
 use serde::Serialize;
 
+use super::diff::write_changes;
 use crate::ui;
 
 /// Show the prompts, replies, tool calls, and edits behind a change.
@@ -22,6 +23,10 @@ pub struct Args {
     /// Print JSON with the full text of every event.
     #[arg(long)]
     json: bool,
+
+    /// Show each edit's changes as a diff, with secrets redacted.
+    #[arg(short, long, conflicts_with = "json")]
+    diff: bool,
 }
 
 /// The longest text shown per event in the text view.
@@ -92,8 +97,39 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             ui::printable(&actor_name(&event.actor)),
             preview(&text)
         )?;
+        if args.diff
+            && let EventKind::Edit { before, after } = &event.kind
+        {
+            write_edit_diff(&mut out, &repo, before, after)?;
+        }
     }
     out.flush()?;
+    Ok(())
+}
+
+/// Writes an edit's changes as a diff, indented under its event, with
+/// secrets redacted: an edit can hold a file the commit never kept, such
+/// as one an agent wrote and then deleted. Contents a reviewer removed, or
+/// that are missing, are noted instead.
+fn write_edit_diff(
+    out: &mut impl Write,
+    repo: &Repo,
+    before: &butter_store::ObjectId,
+    after: &butter_store::ObjectId,
+) -> Result<()> {
+    let mut diff = Vec::new();
+    for change in diff_trees(repo.store(), before, after)? {
+        if contents_gone(repo, &change)?.is_some() {
+            let path = ui::printable_path(&change.path);
+            writeln!(diff, "diff {path}{}", removed_note(repo, &change)?)?;
+        } else {
+            write_changes(&mut diff, repo, std::slice::from_ref(&change), false)?;
+        }
+    }
+    let diff = redact_text(repo.scanner(), &String::from_utf8_lossy(&diff));
+    for line in diff.lines() {
+        writeln!(out, "    {line}")?;
+    }
     Ok(())
 }
 

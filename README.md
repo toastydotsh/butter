@@ -83,7 +83,7 @@ shells to add integration and completions to.
 | `butter large list [-r REV]` / `fetch [-r REV]` | List a commit's large files and their sizes, or download the ones that aren't here |
 | `butter verify` | Check that every object is intact and nothing is missing |
 | `butter gc [--keep N]` | Forget all but the last N operations (at most 1,024), and delete what nothing refers to |
-| `butter timeline [-r REV] [--json]` | Show the prompts, tool calls, replies, and edits behind a change |
+| `butter timeline [-r REV] [--diff \| --json]` | Show the prompts, tool calls, replies, and edits behind a change; `--diff` shows what each edit changed |
 | `butter note TEXT` / `butter mark LABEL` | Add a summary or a marker to the timeline |
 | `butter hook setup HARNESS` | Print how to record Claude Code, Codex, OpenCode, or Pi sessions |
 

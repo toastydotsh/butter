@@ -246,35 +246,41 @@ impl Event {
     pub fn redacted_with(&self, findings: &[Finding]) -> Event {
         let mut event = self.clone();
         event.findings.clear();
-        let Some(text) = event.kind.text_mut() else {
-            return event;
-        };
-        let mut sorted: Vec<&Finding> = findings.iter().collect();
-        sorted.sort_by_key(|finding| (finding.start, finding.end));
-
-        let mut redacted = String::with_capacity(text.len());
-        let mut at = 0;
-        let mut sorted = sorted.into_iter().peekable();
-        while let Some(finding) = sorted.next() {
-            let mut start = (finding.start as usize).clamp(at, text.len());
-            while !text.is_char_boundary(start) {
-                start -= 1;
-            }
-            let mut end = (finding.end as usize).min(text.len());
-            while let Some(next) = sorted.next_if(|next| (next.start as usize) < end) {
-                end = end.max((next.end as usize).min(text.len()));
-            }
-            while !text.is_char_boundary(end) {
-                end += 1;
-            }
-            redacted.push_str(&text[at..start.max(at)]);
-            redacted.push_str(&format!("[auto-redacted: {}]", finding.rule));
-            at = end.max(at);
+        if let Some(text) = event.kind.text_mut() {
+            *text = redact_text(text, findings);
         }
-        redacted.push_str(&text[at..]);
-        *text = redacted;
         event
     }
+}
+
+/// `text` with each finding replaced by `[auto-redacted: <rule>]`.
+/// Overlapping findings are replaced together, and ranges that split a
+/// character are widened to whole characters.
+pub fn redact_text(text: &str, findings: &[Finding]) -> String {
+    let mut sorted: Vec<&Finding> = findings.iter().collect();
+    sorted.sort_by_key(|finding| (finding.start, finding.end));
+
+    let mut redacted = String::with_capacity(text.len());
+    let mut at = 0;
+    let mut sorted = sorted.into_iter().peekable();
+    while let Some(finding) = sorted.next() {
+        let mut start = (finding.start as usize).clamp(at, text.len());
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = (finding.end as usize).min(text.len());
+        while let Some(next) = sorted.next_if(|next| (next.start as usize) < end) {
+            end = end.max((next.end as usize).min(text.len()));
+        }
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        redacted.push_str(&text[at..start.max(at)]);
+        redacted.push_str(&format!("[auto-redacted: {}]", finding.rule));
+        at = end.max(at);
+    }
+    redacted.push_str(&text[at..]);
+    redacted
 }
 
 #[cfg(test)]

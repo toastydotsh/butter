@@ -307,6 +307,23 @@ pub fn redact(
     (event.redacted_with(&findings), rules)
 }
 
+/// `text` with every secret the scanner finds replaced by
+/// `[auto-redacted: <rule>]`, as events are shown. For text that isn't an
+/// event's, such as the diff of an edit.
+pub fn redact_text(scanner: &Scanner, text: &str) -> String {
+    let offset = |at: usize| u32::try_from(at).unwrap_or(u32::MAX);
+    let findings: Vec<Finding> = scanner
+        .scan(text)
+        .into_iter()
+        .map(|finding| Finding {
+            rule: finding.rule,
+            start: offset(finding.start),
+            end: offset(finding.end),
+        })
+        .collect();
+    butter_store::timeline::redact_text(text, &findings)
+}
+
 /// An edit happening now, from one tree to another. Edits have no text, so
 /// nothing is scanned.
 pub fn edit_event(actor: Actor, before: ObjectId, after: ObjectId) -> Event {
