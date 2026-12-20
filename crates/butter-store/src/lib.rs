@@ -7,6 +7,7 @@ mod local_pack;
 pub mod object;
 pub mod pack;
 pub mod store;
+pub mod sys;
 pub mod timeline;
 
 pub use encoding::DecodeError;

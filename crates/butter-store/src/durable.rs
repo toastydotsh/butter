@@ -1,6 +1,6 @@
 //! Helpers that make file writes survive crashes and power loss.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -29,9 +29,28 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Makes a file's contents durable. Windows only flushes a file opened for
+/// writing.
+pub fn sync_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let file = fs::File::open(path)?;
+    #[cfg(windows)]
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.sync_all()
+}
+
 /// Makes a directory's entries durable, such as a file just renamed into it.
+/// Windows journals them itself, and can't open a directory as a file.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Makes the contents of `files`, all on the filesystem holding `dir`,
@@ -44,14 +63,14 @@ pub(crate) fn sync_files<'a>(
     #[cfg(target_os = "linux")]
     {
         let _ = files;
-        rustix::fs::syncfs(File::open(dir)?)?;
+        rustix::fs::syncfs(fs::File::open(dir)?)?;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = dir;
         for file in files {
-            File::open(file)?.sync_all()?;
+            sync_file(file)?;
         }
         Ok(())
     }
@@ -63,7 +82,7 @@ pub(crate) fn sync_files<'a>(
 pub fn sync_filesystem(dir: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        rustix::fs::syncfs(File::open(dir)?)?;
+        rustix::fs::syncfs(fs::File::open(dir)?)?;
         Ok(true)
     }
     #[cfg(not(target_os = "linux"))]

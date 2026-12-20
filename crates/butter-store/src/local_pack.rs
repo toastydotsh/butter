@@ -15,7 +15,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,6 +22,7 @@ use std::thread::JoinHandle;
 
 use crate::id::ObjectId;
 use crate::object::ObjectKind;
+use crate::sys::read_exact_at;
 
 pub(crate) const PACK_MAGIC: &[u8; 8] = b"BTRLPCK\x01";
 pub(crate) const INDEX_MAGIC: &[u8; 8] = b"BTRLIDX\x01";
@@ -78,7 +78,7 @@ impl Index {
     fn open(path: &Path) -> io::Result<Index> {
         let file = File::open(path)?;
         let mut header = vec![0u8; HEADER_BYTES + FANOUT_BYTES];
-        file.read_exact_at(&mut header, 0)?;
+        read_exact_at(&file, &mut header, 0)?;
         if &header[..8] != INDEX_MAGIC {
             return Err(other("not a butter pack index"));
         }
@@ -118,7 +118,8 @@ impl Index {
         let start = self.fanout[usize::from(first)];
         let end = self.fanout[usize::from(first) + 1];
         let mut entries = vec![0u8; (end - start) as usize * ENTRY_BYTES];
-        self.file.read_exact_at(
+        read_exact_at(
+            &self.file,
             &mut entries,
             (HEADER_BYTES + FANOUT_BYTES) as u64 + start * ENTRY_BYTES as u64,
         )?;
@@ -212,7 +213,7 @@ impl Pack {
         let index = Index::open(index_path)?;
         let pack = File::open(&pack_path)?;
         let mut magic = [0u8; 8];
-        pack.read_exact_at(&mut magic, 0)?;
+        read_exact_at(&pack, &mut magic, 0)?;
         if &magic != PACK_MAGIC {
             return Err(other("not a butter local pack"));
         }
@@ -254,7 +255,7 @@ impl Pack {
     fn chunk_kind(&self, location: &Location) -> io::Result<u8> {
         // A zstd block is at most 128 KiB compressed.
         let mut start = vec![0u8; (location.chunk_len as usize).min(160 << 10)];
-        self.pack.read_exact_at(&mut start, location.chunk_offset)?;
+        read_exact_at(&self.pack, &mut start, location.chunk_offset)?;
         let mut tag = [0u8; 1];
         zstd::Decoder::new(start.as_slice())?.read_exact(&mut tag)?;
         Ok(tag[0])
@@ -262,8 +263,7 @@ impl Pack {
 
     fn read_chunk(&self, location: &Location) -> io::Result<Vec<u8>> {
         let mut compressed = vec![0u8; location.chunk_len as usize];
-        self.pack
-            .read_exact_at(&mut compressed, location.chunk_offset)?;
+        read_exact_at(&self.pack, &mut compressed, location.chunk_offset)?;
         let mut chunk = Vec::new();
         zstd::Decoder::new(compressed.as_slice())?.read_to_end(&mut chunk)?;
         Ok(chunk)

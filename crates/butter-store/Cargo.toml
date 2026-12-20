@@ -14,7 +14,7 @@ sha2.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [dev-dependencies]

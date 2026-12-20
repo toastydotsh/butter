@@ -22,12 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::durable::sync_dir;
 use crate::durable::{random_suffix, sync_files};
+use crate::durable::{sync_dir, sync_file};
 use crate::encoding::DecodeError;
 use crate::id::ObjectId;
 use crate::local_pack::{self, ChunkCache, Location, Pack, PackWriter};
 use crate::object::{LargeMeta, ObjectKind, StoredObject};
+use crate::sys;
 
 /// zstd's fastest level. Snapshots hash and store every changed file, so
 /// speed matters more than size here.
@@ -523,9 +524,7 @@ impl Store {
         let staged_pack = staged_index.with_extension("pack");
         let context = || format!("storing {}", staged_pack.display());
         for path in [&staged_pack, &staged_index.to_path_buf()] {
-            fs::File::open(path)
-                .and_then(|file| file.sync_all())
-                .map_err(io_error(context()))?;
+            sync_file(path).map_err(io_error(context()))?;
         }
         match fs::create_dir(&self.packs_dir) {
             Ok(()) => {
@@ -705,16 +704,22 @@ impl Store {
     /// The stored file's identity and times, which change whenever anything
     /// writes or replaces it, or `None` if it isn't a regular file here.
     fn large_stamp(&self, id: &ObjectId) -> Result<Option<LargeStamp>> {
-        use std::os::unix::fs::MetadataExt;
-
         match fs::symlink_metadata(self.large_path(id)) {
-            Ok(metadata) if metadata.is_file() => Ok(Some(LargeStamp {
-                size: metadata.len(),
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                ctime: (metadata.ctime(), metadata.ctime_nsec()),
-                mtime: (metadata.mtime(), metadata.mtime_nsec()),
-            })),
+            Ok(metadata) if metadata.is_file() => {
+                let sys::Stamp {
+                    dev,
+                    ino,
+                    ctime,
+                    mtime,
+                } = sys::stamp(&metadata);
+                Ok(Some(LargeStamp {
+                    size: metadata.len(),
+                    dev,
+                    ino,
+                    ctime,
+                    mtime,
+                }))
+            }
             Ok(_) => Ok(None),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(io_error(format!("reading large file {id}"))(err)),
@@ -802,14 +807,8 @@ impl Store {
     /// Opens a large file's stored contents, never through a symlink. A
     /// reader checks them against the ID with [`LargeReader::finish`].
     pub fn open_large(&self, id: &ObjectId) -> Result<LargeReader> {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let path = self.large_path(id);
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&path)
-        {
+        let file = match sys::no_follow(OpenOptions::new().read(true)).open(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(StoreError::NotFound(*id));
@@ -1010,8 +1009,6 @@ impl Store {
     /// Creates and locks a staging directory, or returns `None` if another
     /// process's cleanup deleted it before the lock was taken.
     fn create_staging_dir(&self) -> Result<Option<Staging>> {
-        use std::os::unix::fs::MetadataExt;
-
         let dir = self.tmp_dir.join(random_suffix());
         fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
         let lock_path = dir.join("lock");
@@ -1027,11 +1024,10 @@ impl Store {
         };
         lock.lock()
             .map_err(io_error(format!("locking {}", lock_path.display())))?;
-        let still_there = lock
+        let metadata = lock
             .metadata()
-            .map_err(io_error(format!("reading {}", lock_path.display())))?
-            .nlink()
-            > 0;
+            .map_err(io_error(format!("reading {}", lock_path.display())))?;
+        let still_there = sys::is_linked(&metadata);
         Ok(still_there.then_some(Staging { dir, _lock: lock }))
     }
 
@@ -1451,9 +1447,7 @@ impl Store {
         let few = staged.len() <= FEW_OBJECTS;
         if few {
             for (_, tmp) in staged {
-                fs::File::open(tmp)
-                    .and_then(|file| file.sync_all())
-                    .map_err(io_error("syncing new objects"))?;
+                sync_file(tmp).map_err(io_error("syncing new objects"))?;
             }
         } else {
             sync_files(
