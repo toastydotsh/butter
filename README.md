@@ -56,7 +56,7 @@ shells to add integration and completions to.
 | --- | --- |
 | `butter init [PATH]` | Create a repository |
 | `butter status` | Show the working copy's changes and its parent |
-| `butter diff [-r REV] [--summary]` | Show the changes a commit makes |
+| `butter diff [-r REV] [--summary]` | Show the changes a commit made |
 | `butter describe [REV] [-m MESSAGE \| --stdin]` | Set a commit's description; without `-m` or `--stdin`, in `$BUTTER_EDITOR`, `$VISUAL`, or `$EDITOR` |
 | `butter new [-m MESSAGE] [-r REV]` | Start a new commit on top of `@`, or of `REV`, checking out its files |
 | `butter edit REV` | Check out a commit to change it; its descendants follow each change |
