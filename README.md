@@ -107,13 +107,10 @@ Common commands have short names:
 
 ### Workspaces
 
-Each workspace is a separate directory with its own working-copy commit, so
+A workspace is a separate directory with its own working-copy commit, so
 several agents and people can work at once without disturbing each other.
-`butter workspace add NAME` creates one in
-`~/.butter/workspaces/<repository>-<id>/NAME`. It starts from your current
-files: your current commit becomes a finished commit, and both you and the
-new workspace continue from new commits on top of it. Give it `--agent`, `--model`, `--harness`, and
-`--session` to record which agent works there.
+`butter workspace add NAME` creates a new workspace in
+`~/.butter/workspaces/<repository>-<id>/NAME`.
 
 No command changes another workspace's working copy. If you rewrite a commit
 another workspace builds on, that workspace stays on the old version until it
