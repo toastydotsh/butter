@@ -268,7 +268,7 @@ fn describe_takes_the_description_from_an_editor_or_standard_input() {
     let editor = repo.root.join("../editor.sh");
     std::fs::write(
         &editor,
-        "#!/bin/sh\ngrep -q '^change five' \"$1\" || exit 1\nsed -i '1s/.*/Edited by a program/' \"$1\"\n",
+        "#!/bin/sh\ngrep -q '^change five' \"$1\" || exit 1\n{ echo 'Edited by a program'; tail -n +2 \"$1\"; } > \"$1.new\"\nmv \"$1.new\" \"$1\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
