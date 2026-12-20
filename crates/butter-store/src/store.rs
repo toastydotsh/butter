@@ -1741,7 +1741,15 @@ mod tests {
         fs::write(store.large_meta_path(&id), &record).unwrap();
         assert_ne!(store.large_meta(&id).unwrap(), meta);
         // ...but contents written since are read again, and found damaged.
+        // Filesystems keep times to a clock tick, which a fast machine can
+        // finish this test within, so the write is dated a second later.
         fs::write(store.large_path(&id), b"large Contents").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(store.large_path(&id))
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(1))
+            .unwrap();
         assert!(matches!(
             store.large_meta(&id),
             Err(StoreError::Corrupt { .. })
