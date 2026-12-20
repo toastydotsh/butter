@@ -49,11 +49,9 @@ const MAX_MARKER_LEN: u64 = 128;
 /// Reads a small marker file: a regular file, never through a symlink, of
 /// at most [`MAX_MARKER_LEN`] bytes.
 fn read_marker(path: &Path) -> Option<String> {
-    use rustix::fs::{Mode, OFlags};
     use std::io::Read;
 
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    let file = crate::sys::open_no_follow(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -292,15 +290,12 @@ fn view_commits(view: &View) -> Vec<ObjectId> {
 /// Fails if one can't be read: what its files refer to might be needed,
 /// and only its state says.
 fn workspace_dirs(repo: &Repo) -> Result<Vec<PathBuf>> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
     let mut dirs = Vec::new();
     for (name, workspace) in &repo.view().workspaces {
         let dir = if workspace.path.is_empty() {
             repo.repo_dir().to_owned()
         } else {
-            Path::new(OsStr::from_bytes(&workspace.path)).join(crate::repo::REPO_DIR)
+            Path::new(&crate::sys::os_str(&workspace.path)).join(crate::repo::REPO_DIR)
         };
         let real = fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir());
         if !real {

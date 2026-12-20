@@ -16,6 +16,7 @@
 //! weren't removed meanwhile.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use crate::error::{Error, Result, io_error};
 use crate::redaction::reviewer_name;
 use crate::repo::Repo;
 use crate::review::{read_signed_file, split_signed, trusted_reviewers, verify_signature};
+use crate::sys::{Dir, Kind};
 use crate::timeline;
 
 pub const NAMESPACE: &str = "butter-remove";
@@ -757,8 +759,6 @@ impl FindingsCache {
     /// Everything goes through the directory, opened without following a
     /// symlink, so nothing outside it is written or deleted.
     fn save(&self, repo: &Repo) {
-        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-
         if !self.changed {
             return;
         }
@@ -773,27 +773,25 @@ impl FindingsCache {
         lines.sort();
 
         let tmp = format!(".tmp-{}", butter_store::durable::random_name());
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let Ok(file) = rustix::fs::openat(&dir, tmp.as_str(), flags, Mode::from_raw_mode(0o600))
-        else {
+        let Ok(mut file) = dir.create_file(OsStr::new(&tmp), 0o600) else {
             return;
         };
-        let mut file = fs::File::from(file);
         let written = std::io::Write::write_all(&mut file, lines.concat().as_bytes());
         drop(file);
         if written.is_err()
-            || rustix::fs::renameat(&dir, tmp.as_str(), &dir, self.name.as_str()).is_err()
+            || dir
+                .rename(OsStr::new(&tmp), &dir, OsStr::new(&self.name))
+                .is_err()
         {
-            let _ = rustix::fs::unlinkat(&dir, tmp.as_str(), AtFlags::empty());
+            let _ = dir.remove_file(OsStr::new(&tmp));
             return;
         }
 
-        let Ok(entries) = rustix::fs::Dir::read_from(&dir) else {
+        let Ok(entries) = dir.entries() else {
             return;
         };
-        for entry in entries.flatten() {
-            let Ok(other) = entry.file_name().to_str() else {
+        for entry in entries {
+            let Some(other) = entry.to_str() else {
                 continue;
             };
             // Other rules' caches, and temporary files a save left when it
@@ -803,10 +801,11 @@ impl FindingsCache {
             if !(is_cache || is_temporary) || other == self.name {
                 continue;
             }
-            let regular = rustix::fs::statat(&dir, other, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile);
+            let regular = dir
+                .stat(OsStr::new(other))
+                .is_ok_and(|stat| stat.kind == Kind::File);
             if regular {
-                let _ = rustix::fs::unlinkat(&dir, other, AtFlags::empty());
+                let _ = dir.remove_file(OsStr::new(other));
             }
         }
     }
@@ -814,16 +813,13 @@ impl FindingsCache {
 
 /// Opens the findings directory, never through a symlink, creating it
 /// first if `create`.
-fn open_findings_dir(repo: &Repo, create: bool) -> Option<rustix::fd::OwnedFd> {
-    use rustix::fs::{CWD, Mode, OFlags};
-
+fn open_findings_dir(repo: &Repo, create: bool) -> Option<Dir> {
     let path = repo.repo_dir().join(FINDINGS_DIR);
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match rustix::fs::openat(CWD, &path, flags, Mode::empty()) {
+    match Dir::open(&path) {
         Ok(dir) => Some(dir),
-        Err(rustix::io::Errno::NOENT) if create => {
-            rustix::fs::mkdirat(CWD, &path, Mode::from_raw_mode(0o700)).ok()?;
-            rustix::fs::openat(CWD, &path, flags, Mode::empty()).ok()
+        Err(err) if create && err.kind() == std::io::ErrorKind::NotFound => {
+            crate::sys::dir_builder(0o700).create(&path).ok()?;
+            Dir::open(&path).ok()
         }
         Err(_) => None,
     }
@@ -831,12 +827,10 @@ fn open_findings_dir(repo: &Repo, create: bool) -> Option<rustix::fd::OwnedFd> {
 
 /// Reads a regular file of at most [`MAX_FINDINGS_LEN`] bytes in `dir`,
 /// never through a symlink.
-fn read_small_file(dir: &rustix::fd::OwnedFd, name: &str) -> Option<String> {
-    use rustix::fs::{Mode, OFlags};
+fn read_small_file(dir: &Dir, name: &str) -> Option<String> {
     use std::io::Read;
 
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = fs::File::from(rustix::fs::openat(dir, name, flags, Mode::empty()).ok()?);
+    let file = dir.open_file(OsStr::new(name)).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -1006,6 +1000,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_symlinked_cache_directory_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let (repo, events, tree) = two_leftovers(dir.path());

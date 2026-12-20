@@ -6,8 +6,7 @@
 //! restoring an old view wholesale.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+
 use std::path::Path;
 
 use butter_store::{ObjectId, Operation, Revert, View};
@@ -247,7 +246,8 @@ fn reverse(
         }
         match was {
             Some(workspace) => {
-                let root = Path::new(OsStr::from_bytes(&workspace.path));
+                let root = crate::sys::os_str(&workspace.path);
+                let root = Path::new(&root);
                 if !workspace.path.is_empty() && !directory_claims_workspace(root, repo_dir, name) {
                     return Err(conflict(format!(
                         "workspace {name}'s directory is gone or no longer belongs to it"

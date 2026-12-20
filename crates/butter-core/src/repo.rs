@@ -698,22 +698,18 @@ fn operation_user(config: &Config) -> String {
 }
 
 fn hostname() -> String {
-    rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned()
+    crate::sys::hostname()
 }
 
 /// The directory a workspace's files live in.
 pub(crate) fn workspace_root(repo_dir: &Path, workspace: &Workspace) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
     if workspace.path.is_empty() {
         repo_dir
             .parent()
             .expect("the repository directory has a parent")
             .to_owned()
     } else {
-        PathBuf::from(std::ffi::OsStr::from_bytes(&workspace.path))
+        PathBuf::from(&*crate::sys::os_str(&workspace.path))
     }
 }
 
@@ -748,24 +744,21 @@ fn find_root(start: &Path) -> Result<PathBuf> {
 /// prompts, tool input, and the repository's history, and hiding a directory
 /// hides everything in it, including lock files others could otherwise hold.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .mode(0o700)
+    crate::sys::dir_builder(0o700)
         .create(dir)
         .map_err(io_error(format!("creating {}", dir.display())))
 }
 
 /// Creates a directory, and any missing parents, only its owner can enter.
 pub(crate) fn create_private_dir_all(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
+    crate::sys::dir_builder(0o700)
         .recursive(true)
-        .mode(0o700)
         .create(dir)
         .map_err(io_error(format!("creating {}", dir.display())))
 }
 
 /// Removes group and other access from a directory, if it has any.
+#[cfg(unix)]
 pub(crate) fn make_private(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let context = || format!("making {} private", dir.display());
@@ -777,6 +770,12 @@ pub(crate) fn make_private(dir: &Path) -> Result<()> {
         fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o7700))
             .map_err(io_error(context()))?;
     }
+    Ok(())
+}
+
+/// Windows has no group and other access to remove.
+#[cfg(windows)]
+pub(crate) fn make_private(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -818,15 +817,15 @@ fn check_workspace_identity(view: &View, name: &str, root: &Path, repo_dir: &Pat
 /// Opens a lock file, creating it if needed, but never through a symlink,
 /// which could make this hold some other lock.
 fn open_lock(path: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
-        .map_err(io_error(format!("opening {}", path.display())))
+    butter_store::sys::no_follow(
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+    )
+    .open(path)
+    .map_err(io_error(format!("opening {}", path.display())))
 }
 
 pub(crate) fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> {

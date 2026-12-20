@@ -14,7 +14,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use butter_scan::Scanner;
@@ -23,6 +22,7 @@ use butter_store::{Actor, Agent, ChangeId, Event, EventKind, Finding, ObjectId};
 
 use crate::error::{Error, Result, io_error};
 use crate::repo::{Repo, now};
+use crate::sys::{dir_builder, same_file, with_mode};
 
 const JOURNAL_DIR: &str = "timelines";
 const CHECKSUM_LEN: usize = 16;
@@ -466,13 +466,15 @@ fn parse(data: &[u8]) -> (Vec<Event>, usize, Tail) {
 fn open_locked(path: &Path) -> io::Result<(File, bool)> {
     loop {
         let created = !path.exists();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
+        let file = with_mode(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+            0o600,
+        )
+        .open(path)?;
         file.lock()?;
         let current = fs::symlink_metadata(path);
         match current {
@@ -481,10 +483,6 @@ fn open_locked(path: &Path) -> io::Result<(File, bool)> {
             _ => continue,
         }
     }
-}
-
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 /// Appends `events` to a change's timeline. Does nothing if there are none.
@@ -510,9 +508,8 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
     }
     let context = || format!("recording in {}", path.display());
     let dir = path.parent().expect("journal paths have a parent");
-    fs::DirBuilder::new()
+    dir_builder(0o700)
         .recursive(true)
-        .mode(0o700)
         .create(dir)
         .map_err(io_error(context()))?;
 
@@ -531,10 +528,7 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
             // records, then put it in place while still holding the lock.
             let fresh_path =
                 path.with_file_name(format!(".{}.tmp-{}", change.to_letters(), random_name()));
-            let mut fresh = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
+            let mut fresh = with_mode(OpenOptions::new().write(true).create_new(true), 0o600)
                 .open(&fresh_path)
                 .map_err(io_error(context()))?;
             // Locked before it's in place, so a concurrent append waits
@@ -595,11 +589,8 @@ pub fn rewrite(
 
     let fresh_path = path.with_file_name(format!(".{}.tmp-{}", change.to_letters(), random_name()));
     let result = (|| {
-        let mut fresh = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&fresh_path)?;
+        let mut fresh =
+            with_mode(OpenOptions::new().write(true).create_new(true), 0o600).open(&fresh_path)?;
         fresh.write_all(&encode_records(&events))?;
         fresh.sync_all()?;
         fs::rename(&fresh_path, &path)?;
@@ -898,6 +889,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn journals_are_private() {
         use std::os::unix::fs::PermissionsExt;
 

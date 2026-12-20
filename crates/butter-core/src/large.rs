@@ -69,9 +69,8 @@ impl Policy {
     /// bytes, is a large file: matched by a pattern, whatever its size, or
     /// at least the threshold and at most the most.
     pub fn is_large(&self, path: &[u8], size: u64) -> bool {
-        use std::os::unix::ffi::OsStrExt;
-
-        let os_path = Path::new(std::ffi::OsStr::from_bytes(path));
+        let os_path = crate::sys::os_str(path);
+        let os_path = Path::new(&os_path);
         if self
             .patterns
             .matched_path_or_any_parents(os_path, false)

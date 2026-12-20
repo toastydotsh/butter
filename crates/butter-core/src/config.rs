@@ -194,7 +194,7 @@ pub fn global_config_path() -> Option<PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))?;
+        .or_else(|| crate::sys::home_dir().map(|home| home.join(".config")))?;
     Some(config_home.join("butter").join("butter.toml"))
 }
 
@@ -235,8 +235,6 @@ pub fn load(repo_root: &Path, global_path: Option<&Path>) -> Result<Config, Conf
 /// as `/tmp`, and its directory must not be a repository, whose
 /// `.butter.toml` is shared rather than personal.
 fn is_personal_dir(dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
     let is_repository = [".butter", ".git", ".jj"]
         .iter()
         .any(|metadata| dir.join(metadata).exists());
@@ -244,7 +242,7 @@ fn is_personal_dir(dir: &Path) -> bool {
         return false;
     }
     match fs::symlink_metadata(dir.join(PROJECT_CONFIG_FILE)) {
-        Ok(metadata) => metadata.uid() == rustix::process::getuid().as_raw(),
+        Ok(metadata) => crate::sys::owned_by_me(&metadata),
         Err(_) => true,
     }
 }

@@ -10,32 +10,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use butter_store::durable::{random_name, sync_filesystem};
 use butter_store::object::{ObjectKind, names_match};
 use butter_store::{EntryKind, ObjectId, Store};
 use rayon::prelude::*;
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
-use rustix::io::Errno;
 
 use super::state::FileState;
 use crate::config::OVERRIDE_CONFIG_FILE;
 use crate::diff::{Change, diff_trees};
 use crate::error::{Error, Result};
+use crate::sys::{self, Dir, Identity, Kind, Stat, os_str};
 use crate::tree::{FileEntry, flatten};
 
 /// Where new files are written before being renamed into place. It's inside
 /// `.butter`, on the same filesystem as the working copy, and out of sight
 /// of snapshots.
 pub(crate) const CHECKOUT_TMP_DIR: &str = "checkout_tmp";
-
-const DIR_FLAGS: OFlags = OFlags::DIRECTORY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::RDONLY)
-    .union(OFlags::CLOEXEC);
 
 fn checkout_error(path: &[u8], action: &str, err: impl std::fmt::Display) -> Error {
     Error::Checkout(format!(
@@ -86,8 +78,9 @@ pub(crate) fn checkout(
     for change in changes.iter().filter(|change| change.after.is_none()) {
         let (parent, name) = split_parent(&change.path);
         if let Some(dir) = open_dir(&root_dir, parent, false)? {
-            match rustix::fs::unlinkat(&dir, OsStr::from_bytes(name), AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
+            match dir.remove_file(&os_str(name)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(checkout_error(&change.path, "delete", err)),
             }
         }
@@ -104,7 +97,7 @@ pub(crate) fn checkout(
         let (parent, name) = split_parent(path);
         if let Some(dir) = open_dir(&root_dir, parent, false)? {
             // Directories that still hold untracked files stay.
-            let _ = rustix::fs::unlinkat(&dir, OsStr::from_bytes(name), AtFlags::REMOVEDIR);
+            let _ = dir.remove_dir(&os_str(name));
         }
     }
 
@@ -162,8 +155,8 @@ fn written_files_synced() -> bool {
 fn write_file(
     store: &Store,
     root_dir: &Root,
-    tmp_dir: &OwnedFd,
-    last_dir: &mut Option<(Vec<u8>, OwnedFd)>,
+    tmp_dir: &Dir,
+    last_dir: &mut Option<(Vec<u8>, Dir)>,
     path: &[u8],
     entry: FileEntry,
     new: bool,
@@ -191,7 +184,7 @@ fn write_file(
             .map_err(|err| checkout_error(path, "write", err))
             .and_then(|()| Ok(contents.finish()?));
         if let Err(err) = written {
-            let _ = rustix::fs::unlinkat(tmp_dir, &tmp_name, AtFlags::empty());
+            let _ = tmp_dir.remove_file(OsStr::new(&tmp_name));
             // Damaged contents go, so the next try says the file isn't here
             // and a fetch gets it again.
             if matches!(err, Error::Store(butter_store::StoreError::Corrupt { .. })) {
@@ -204,22 +197,21 @@ fn write_file(
         write_tmp(tmp_dir, &tmp_name, entry.kind, &contents)
             .map_err(|err| checkout_error(path, "write", err))?;
     }
-    if !made_in_place
-        && let Err(err) = rustix::fs::renameat(tmp_dir, &tmp_name, dir, OsStr::from_bytes(name))
-    {
-        let _ = rustix::fs::unlinkat(tmp_dir, &tmp_name, AtFlags::empty());
+    if !made_in_place && let Err(err) = tmp_dir.rename(OsStr::new(&tmp_name), dir, &os_str(name)) {
+        let _ = tmp_dir.remove_file(OsStr::new(&tmp_name));
         return Err(checkout_error(path, "replace", err));
     }
-    let stat = rustix::fs::statat(dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW)
+    let stat = dir
+        .stat(&os_str(name))
         .map_err(|err| checkout_error(path, "read", err))?;
     let state = FileState {
         kind: entry.kind,
-        size: size(&stat),
-        mtime_ns: mtime_ns(&stat),
-        ctime_ns: ctime_ns(&stat),
-        inode: inode(&stat),
+        size: stat.size,
+        mtime_ns: stat.mtime_ns,
+        ctime_ns: stat.ctime_ns,
+        inode: stat.inode,
         id: entry.id,
-        linked: stat.st_nlink > 1,
+        linked: stat.links > 1,
     };
     Ok((path.to_vec(), state))
 }
@@ -250,21 +242,15 @@ pub(crate) fn check_first_checkout(
 }
 
 /// Opens the directory new files wait in, creating it if needed.
-fn open_tmp_dir(repo_dir: &Path) -> Result<OwnedFd> {
+fn open_tmp_dir(repo_dir: &Path) -> Result<Dir> {
     let tmp_path = repo_dir.join(CHECKOUT_TMP_DIR);
+    let shown = sys::os_bytes(tmp_path.as_os_str());
     match std::fs::create_dir(&tmp_path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => {
-            return Err(checkout_error(
-                tmp_path.as_os_str().as_bytes(),
-                "create",
-                err,
-            ));
-        }
+        Err(err) => return Err(checkout_error(shown, "create", err)),
     }
-    rustix::fs::open(&tmp_path, DIR_FLAGS, Mode::empty())
-        .map_err(|err| checkout_error(tmp_path.as_os_str().as_bytes(), "open", err))
+    Dir::open(&tmp_path).map_err(|err| checkout_error(shown, "open", err))
 }
 
 /// Checks everything that could make the checkout fail or lose data, before
@@ -272,7 +258,7 @@ fn open_tmp_dir(repo_dir: &Path) -> Result<OwnedFd> {
 fn preflight(
     store: &Store,
     root_dir: &Root,
-    tmp_dir: &OwnedFd,
+    tmp_dir: &Dir,
     to: &ObjectId,
     changes: &[Change],
     files: &BTreeMap<Vec<u8>, FileState>,
@@ -332,7 +318,7 @@ fn preflight(
                 absent.insert(ancestor);
             }
             if let Some(stat) = stat
-                && FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+                && stat.kind != Kind::Dir
                 && !removed.contains(ancestor)
             {
                 return Err(checkout_error(
@@ -454,8 +440,8 @@ fn check_on_disk(
     let Some(stat) = stat_at(root_dir, &change.path)? else {
         return Ok(());
     };
-    let file_type = FileType::from_raw_mode(stat.st_mode);
-    if file_type == FileType::Directory {
+    let file_type = stat.kind;
+    if file_type == Kind::Dir {
         // Holds files this checkout removes; a leftover untracked file makes
         // the final rename fail without losing anything.
         return Ok(());
@@ -470,11 +456,11 @@ fn check_on_disk(
     match expect {
         Expect::Tracked => {
             let known = files.get(&change.path).ok_or_else(in_the_way)?;
-            let matches = known.size == size(&stat)
-                && known.mtime_ns == mtime_ns(&stat)
-                && known.ctime_ns == ctime_ns(&stat)
-                && known.inode == inode(&stat)
-                && (known.kind == EntryKind::Symlink) == (file_type == FileType::Symlink);
+            let matches = known.size == stat.size
+                && known.mtime_ns == stat.mtime_ns
+                && known.ctime_ns == stat.ctime_ns
+                && known.inode == stat.inode
+                && (known.kind == EntryKind::Symlink) == (file_type == Kind::Symlink);
             if !matches {
                 return Err(in_the_way());
             }
@@ -499,35 +485,27 @@ fn check_on_disk(
 fn read_on_disk(
     root_dir: &Root,
     path: &[u8],
-    file_type: FileType,
+    file_type: Kind,
 ) -> io::Result<Option<(bool, ObjectId)>> {
     let (parent, name) = split_parent(path);
     let Ok(Some(dir)) = open_dir(root_dir, parent, false) else {
         return Ok(None);
     };
-    let name = OsStr::from_bytes(name);
+    let name = os_str(name);
     let id = match file_type {
-        FileType::Symlink => {
-            let target = rustix::fs::readlinkat(&dir, name, Vec::new())?.into_bytes();
-            ObjectId::hash(ObjectKind::Blob, &target)
-        }
-        FileType::RegularFile => {
-            let fd = rustix::fs::openat(
-                &dir,
-                name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
+        Kind::Symlink => ObjectId::hash(ObjectKind::Blob, &dir.read_link(&name)?),
+        Kind::File => {
+            let mut file: File = dir.open_file(&name)?;
             // Hashed as it's read, since a large file may not fit in memory.
             let mut hasher = blake3::Hasher::new();
             hasher.update(ObjectKind::Blob.name().as_bytes());
             hasher.update(&[0]);
-            io::copy(&mut File::from(fd), &mut hasher)?;
+            io::copy(&mut file, &mut hasher)?;
             ObjectId::from_bytes(*hasher.finalize().as_bytes())
         }
         _ => return Ok(None),
     };
-    Ok(Some((file_type == FileType::Symlink, id)))
+    Ok(Some((file_type == Kind::Symlink, id)))
 }
 
 /// `lstat` of `path` below the root, or `None` if it doesn't exist.
@@ -540,9 +518,16 @@ fn stat_at(root_dir: &Root, path: &[u8]) -> Result<Option<Stat>> {
         Ok(None) | Err(Error::Checkout(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    match rustix::fs::statat(&dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW) {
+    match dir.stat(&os_str(name)) {
         Ok(stat) => Ok(Some(stat)),
-        Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(checkout_error(path, "read", err)),
     }
 }
@@ -551,7 +536,7 @@ fn stat_at(root_dir: &Root, path: &[u8]) -> Result<Option<Stat>> {
 /// case as the same file, as macOS usually does.
 /// What the filesystem `dir` is on ignores in names, found by making a
 /// file and looking it up by another spelling.
-fn probe_folding(dir: &OwnedFd) -> Result<Folding> {
+fn probe_folding(dir: &Dir) -> Result<Folding> {
     let suffix = random_name();
     Ok(Folding {
         case: probe_one(
@@ -569,50 +554,12 @@ fn probe_folding(dir: &OwnedFd) -> Result<Folding> {
 }
 
 /// Whether a file made as `name` in `dir` is found as `other`.
-fn probe_one(dir: &OwnedFd, name: &str, other: &str) -> Result<bool> {
+fn probe_one(dir: &Dir, name: &str, other: &str) -> Result<bool> {
     let probe = |err| checkout_error(b"a probe file", "create", err);
-    rustix::fs::openat(
-        dir,
-        name,
-        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(probe)?;
-    let found = rustix::fs::statat(dir, other, AtFlags::SYMLINK_NOFOLLOW).is_ok();
-    let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+    dir.create_file(OsStr::new(name), 0o600).map_err(probe)?;
+    let found = dir.stat(OsStr::new(other)).is_ok();
+    let _ = dir.remove_file(OsStr::new(name));
     Ok(found)
-}
-
-// `Stat` field types differ between Linux and macOS, so these casts are
-// only redundant on some platforms.
-#[allow(clippy::unnecessary_cast)]
-fn mtime_ns(stat: &Stat) -> i64 {
-    (stat.st_mtime as i64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(stat.st_mtime_nsec as i64)
-}
-
-#[allow(clippy::unnecessary_cast)]
-fn ctime_ns(stat: &Stat) -> i64 {
-    (stat.st_ctime as i64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(stat.st_ctime_nsec as i64)
-}
-
-#[allow(clippy::unnecessary_cast)]
-fn size(stat: &Stat) -> u64 {
-    stat.st_size as u64
-}
-
-#[allow(clippy::unnecessary_cast)]
-fn inode(stat: &Stat) -> u64 {
-    stat.st_ino as u64
-}
-
-/// A file's device and inode. The field types differ between platforms.
-#[allow(clippy::unnecessary_cast)]
-fn identity(stat: &Stat) -> (u64, u64) {
-    (stat.st_dev as u64, stat.st_ino as u64)
 }
 
 fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {
@@ -625,57 +572,53 @@ fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {
 /// The working copy's root directory, and the `.butter` directories checkout
 /// must never write into.
 pub(crate) struct Root {
-    fd: OwnedFd,
-    /// The device and inode of this workspace's `.butter` and the shared
-    /// one. Names can't reach them, since trees can't hold `.butter`, but a
-    /// hard link or a renamed directory could, so checkout also compares
-    /// identities.
-    forbidden: Vec<(u64, u64)>,
+    dir: Dir,
+    /// This workspace's `.butter` and the shared one. Names can't reach
+    /// them, since trees can't hold `.butter`, but a hard link or a renamed
+    /// directory could, so checkout also compares identities.
+    forbidden: Vec<Identity>,
 }
 
 impl Root {
     fn open(root: &Path, repo_dir: &Path) -> Result<Root> {
-        let fd = rustix::fs::open(root, DIR_FLAGS, Mode::empty())
-            .map_err(|err| checkout_error(root.as_os_str().as_bytes(), "open", err))?;
+        let dir = Dir::open(root)
+            .map_err(|err| checkout_error(sys::os_bytes(root.as_os_str()), "open", err))?;
         let forbidden = [root.join(crate::repo::REPO_DIR), repo_dir.to_owned()]
             .iter()
-            .filter_map(|dir| rustix::fs::stat(dir).ok())
-            .map(|stat| identity(&stat))
+            .filter_map(|dir| sys::identity_at(dir).ok())
             .collect();
-        Ok(Root { fd, forbidden })
-    }
-}
-
-impl AsFd for Root {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+        Ok(Root { dir, forbidden })
     }
 }
 
 /// Opens the directory at `path` below `root` without following symlinks.
 /// Returns `None` if it doesn't exist and `create` is false. Refuses to
 /// open a `.butter` directory, by identity as well as by name.
-fn open_dir(root: &Root, path: &[u8], create: bool) -> Result<Option<OwnedFd>> {
-    let mut dir = rustix::io::dup(&root.fd).map_err(|err| checkout_error(b".", "open", err))?;
+fn open_dir(root: &Root, path: &[u8], create: bool) -> Result<Option<Dir>> {
+    let mut dir = root
+        .dir
+        .try_clone()
+        .map_err(|err| checkout_error(b".", "open", err))?;
     if path.is_empty() {
         return Ok(Some(dir));
     }
     for component in path.split(|&byte| byte == b'/') {
-        let name = OsStr::from_bytes(component);
-        let opened = match rustix::fs::openat(&dir, name, DIR_FLAGS, Mode::empty()) {
-            Err(Errno::NOENT) if create => {
-                match rustix::fs::mkdirat(&dir, name, Mode::from_raw_mode(0o777)) {
-                    Ok(()) | Err(Errno::EXIST) => {}
+        let name = os_str(component);
+        let opened = match dir.open_dir(&name) {
+            Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
+                match dir.create_dir(&name, 0o777) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(err) => return Err(checkout_error(path, "create directory", err)),
                 }
-                rustix::fs::openat(&dir, name, DIR_FLAGS, Mode::empty())
+                dir.open_dir(&name)
             }
             other => other,
         };
         dir = match opened {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::NOTDIR | Errno::LOOP) => {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
                 return Err(checkout_error(
                     path,
                     "use directory",
@@ -684,12 +627,10 @@ fn open_dir(root: &Root, path: &[u8], create: bool) -> Result<Option<OwnedFd>> {
             }
             Err(err) => return Err(checkout_error(path, "open directory", err)),
         };
-        let stat =
-            rustix::fs::fstat(&dir).map_err(|err| checkout_error(path, "open directory", err))?;
-        if root
-            .forbidden
-            .contains(&(stat.st_dev as u64, stat.st_ino as u64))
-        {
+        let identity = dir
+            .identity()
+            .map_err(|err| checkout_error(path, "open directory", err))?;
+        if root.forbidden.contains(&identity) {
             return Err(checkout_error(
                 path,
                 "use directory",
@@ -703,32 +644,19 @@ fn open_dir(root: &Root, path: &[u8], create: bool) -> Result<Option<OwnedFd>> {
 /// Makes a file or symlink named `name` in `dir`, unless something has
 /// that name already, which it reports as `false`. A file it couldn't
 /// finish writing is removed.
-fn create_in_place(
-    dir: &impl AsFd,
-    name: &[u8],
-    kind: EntryKind,
-    contents: &[u8],
-) -> io::Result<bool> {
-    let name = OsStr::from_bytes(name);
-    if kind == EntryKind::Symlink {
-        return match rustix::fs::symlinkat(OsStr::from_bytes(contents), dir, name) {
-            Ok(()) => Ok(true),
-            Err(Errno::EXIST) => Ok(false),
-            Err(err) => Err(err.into()),
-        };
-    }
-    let mode = if kind.is_executable() { 0o777 } else { 0o666 };
-    let fd = match rustix::fs::openat(
-        dir,
-        name,
-        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(mode),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::EXIST) => return Ok(false),
-        Err(err) => return Err(err.into()),
+fn create_in_place(dir: &Dir, name: &[u8], kind: EntryKind, contents: &[u8]) -> io::Result<bool> {
+    let name = os_str(name);
+    let created = if kind == EntryKind::Symlink {
+        dir.symlink(&os_str(contents), &name).map(|()| None)
+    } else {
+        dir.create_file(&name, file_mode(kind)).map(Some)
     };
-    let mut file = File::from(fd);
+    let mut file = match created {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) => return Err(err),
+    };
     let written = file.write_all(contents).and_then(|()| {
         if written_files_synced() {
             file.sync_all()
@@ -737,16 +665,20 @@ fn create_in_place(
         }
     });
     if let Err(err) = written {
-        let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+        let _ = dir.remove_file(&name);
         return Err(err);
     }
     Ok(true)
 }
 
-fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> io::Result<()> {
+/// A new file's permissions before the umask.
+fn file_mode(kind: EntryKind) -> u32 {
+    if kind.is_executable() { 0o777 } else { 0o666 }
+}
+
+fn write_tmp(dir: &Dir, name: &str, kind: EntryKind, contents: &[u8]) -> io::Result<()> {
     if kind == EntryKind::Symlink {
-        rustix::fs::symlinkat(OsStr::from_bytes(contents), dir, name)?;
-        return Ok(());
+        return dir.symlink(&os_str(contents), OsStr::new(name));
     }
     write_tmp_from(dir, name, kind, &mut &*contents)
 }
@@ -754,19 +686,12 @@ fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> i
 /// Writes a regular file from `contents`, as it's read, such as a large
 /// file's.
 fn write_tmp_from(
-    dir: &impl AsFd,
+    dir: &Dir,
     name: &str,
     kind: EntryKind,
     contents: &mut impl Read,
 ) -> io::Result<()> {
-    let mode = if kind.is_executable() { 0o777 } else { 0o666 };
-    let fd = rustix::fs::openat(
-        dir,
-        name,
-        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(mode),
-    )?;
-    let mut file = File::from(fd);
+    let mut file = dir.create_file(OsStr::new(name), file_mode(kind))?;
     io::copy(contents, &mut file)?;
     if written_files_synced() {
         file.sync_all()?;
@@ -829,8 +754,9 @@ mod tests {
         std::fs::create_dir(root.join("fine")).unwrap();
         let mut root_dir = Root::open(root, &root.join("missing")).unwrap();
         // Stands in for a bind mount or other alias of `.butter`.
-        let stat = rustix::fs::stat(root.join("alias")).unwrap();
-        root_dir.forbidden.push(identity(&stat));
+        root_dir
+            .forbidden
+            .push(sys::identity_at(&root.join("alias")).unwrap());
 
         assert!(open_dir(&root_dir, b"fine", false).unwrap().is_some());
         for path in [&b"alias"[..], b"alias/inner", b"alias/new"] {

@@ -129,14 +129,10 @@ pub fn record(repo: &Repo, dir: &Path, grant: &Grant, signature: &str) -> Result
     file.push(b'\n');
 
     let context = || format!("recording a grant in {}", dir.display());
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(io_error(context()))?;
-    }
+    crate::sys::dir_builder(0o700)
+        .recursive(true)
+        .create(dir)
+        .map_err(io_error(context()))?;
     write_atomic(&dir.join(&grant.id), &file).map_err(io_error(context()))?;
     Ok(TrustedGrant {
         grant: grant.clone(),
@@ -238,7 +234,7 @@ pub fn trusted_agents(
 
 /// Where grants are kept: `~/.butter/trust`.
 pub fn default_dir() -> Result<PathBuf> {
-    let home = std::env::home_dir()
+    let home = crate::sys::home_dir()
         .ok_or_else(|| Error::Review("can't find your home directory".to_owned()))?;
     Ok(home.join(".butter").join("trust"))
 }

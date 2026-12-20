@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::protocol::{self, Request, Response};
-use super::{Token, socket_path};
+use super::{Answer, Status, Token, socket_path};
 
 /// Longer than a watcher waits for its cookie, so it can answer a rescan
 /// before this gives up, but short, since every command asks.
@@ -17,31 +17,6 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 /// How long `stop` waits for a watcher to exit: several of its ticks, for
 /// the threads it joins on the way out.
 const STOP_WAIT: Duration = Duration::from_secs(2);
-
-/// A watcher's answer to what changed.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Answer {
-    /// Only these paths, relative to the root, changed since the token
-    /// asked about.
-    Changes { token: Token, paths: Vec<Vec<u8>> },
-    /// Anything may have changed: scan everything.
-    Rescan { token: Token },
-}
-
-impl Answer {
-    pub fn token(&self) -> &Token {
-        match self {
-            Answer::Changes { token, .. } | Answer::Rescan { token } => token,
-        }
-    }
-}
-
-/// A running watcher.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Status {
-    pub pid: u32,
-    pub token: Token,
-}
 
 fn ask(workspace_dir: &Path, request: &Request) -> io::Result<Response> {
     let socket = socket_path(workspace_dir, false)

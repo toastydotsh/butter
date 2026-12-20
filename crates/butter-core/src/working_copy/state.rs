@@ -17,12 +17,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use butter_store::durable::{random_name, write_atomic};
 use butter_store::encoding::{DecodeError, Reader, Writer};
 use butter_store::object::validate_name;
+use butter_store::sys::read_exact_at;
 use butter_store::{EntryKind, ObjectId};
 
 use crate::error::{Error, Result, io_error};
@@ -200,13 +200,7 @@ fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
 /// Opens a regular file for reading, never through a symlink and never
 /// blocking.
 fn open_regular(path: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags};
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let file = File::from(fd);
+    let file = crate::sys::open_no_follow(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("it isn't a regular file"));
     }
@@ -368,8 +362,7 @@ impl Base {
         let path = state_dir(workspace_dir).join(name);
         let file = open_regular(&path).map_err(io_error(format!("reading {}", path.display())))?;
         let mut header = [0u8; BASE_HEADER_LEN as usize];
-        file.read_exact_at(&mut header, 0)
-            .map_err(|err| damaged(&path, err))?;
+        read_exact_at(&file, &mut header, 0).map_err(|err| damaged(&path, err))?;
         let number =
             |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().expect("8 bytes"));
         let (count, paths_len) = (number(8), number(16));
@@ -428,9 +421,12 @@ impl Base {
     /// Entry `index`: its path and state.
     fn entry(&self, index: u64) -> Result<(Vec<u8>, FileState)> {
         let mut raw = [0u8; BASE_ENTRY_LEN as usize];
-        self.file
-            .read_exact_at(&mut raw, BASE_HEADER_LEN + index * BASE_ENTRY_LEN)
-            .map_err(|err| damaged(&self.path, err))?;
+        read_exact_at(
+            &self.file,
+            &mut raw,
+            BASE_HEADER_LEN + index * BASE_ENTRY_LEN,
+        )
+        .map_err(|err| damaged(&self.path, err))?;
         let (path, file) = self.decode_entry(&raw, None)?;
         Ok((path, file))
     }
@@ -454,9 +450,7 @@ impl Base {
             None => {
                 let mut path = vec![0; len as usize];
                 let at = BASE_HEADER_LEN + self.count * BASE_ENTRY_LEN + offset;
-                self.file
-                    .read_exact_at(&mut path, at)
-                    .map_err(|err| damaged(&self.path, err))?;
+                read_exact_at(&self.file, &mut path, at).map_err(|err| damaged(&self.path, err))?;
                 path
             }
         };
@@ -499,8 +493,7 @@ impl Base {
             .and_then(|len| table.try_reserve_exact(len).ok())
             .ok_or_else(|| damaged(&self.path, "it's too large to read"))?;
         table.resize(table_len as usize, 0);
-        self.file
-            .read_exact_at(&mut table, BASE_HEADER_LEN)
+        read_exact_at(&self.file, &mut table, BASE_HEADER_LEN)
             .map_err(|err| damaged(&self.path, err))?;
         let (entries, _) = table.as_chunks::<{ BASE_ENTRY_LEN as usize }>();
         entries
@@ -524,9 +517,7 @@ impl Base {
             .and_then(|len| data.try_reserve_exact(len).ok())
             .ok_or_else(|| damaged(&self.path, "it's too large to read"))?;
         data.resize(len as usize, 0);
-        self.file
-            .read_exact_at(&mut data, 0)
-            .map_err(|err| damaged(&self.path, err))?;
+        read_exact_at(&self.file, &mut data, 0).map_err(|err| damaged(&self.path, err))?;
         if blake3::hash(&data[BASE_HEADER_LEN as usize..]).as_bytes()[..] != data[24..56] {
             return Err(damaged(&self.path, "its contents don't match its hash"));
         }
@@ -1192,6 +1183,8 @@ mod tests {
     }
 
     #[test]
+    // Windows files aren't sparse unless asked, so this would need the space.
+    #[cfg(unix)]
     fn a_base_claiming_huge_paths_is_damaged_without_reading_them() {
         let dir = tempfile::tempdir().unwrap();
         state_with(&["a"]).save(dir.path()).unwrap();
@@ -1215,6 +1208,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_state_that_isnt_a_regular_file_fails_without_waiting() {
         let dir = tempfile::tempdir().unwrap();
         state_with(&["a"]).save(dir.path()).unwrap();

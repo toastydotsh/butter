@@ -13,17 +13,26 @@
 //! `.butter/watch-1` directory, so only its owner can reach it. A workspace
 //! too deep for a socket path reaches it through `/proc/self/fd` on Linux,
 //! or else through a private directory in the user's runtime directory.
+//!
+//! Windows has no Unix sockets in std, so there's no watcher there yet, and
+//! every snapshot scans the whole working copy.
 
+#[cfg(unix)]
 mod client;
+#[cfg(unix)]
 mod protocol;
+#[cfg(unix)]
 mod server;
+#[cfg(unix)]
 mod watches;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use client::{Answer, Status, query, status, stop};
-pub use server::{Options, serve};
+#[cfg(unix)]
+pub use client::{query, status, stop};
+#[cfg(unix)]
+pub use server::serve;
 
 use crate::repo::Repo;
 use crate::working_copy::{Recording, snapshot_with};
@@ -35,6 +44,7 @@ use crate::working_copy::{Recording, snapshot_with};
 const WATCH_DIR: &str = "watch-1";
 
 /// The longest socket path every platform accepts.
+#[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 
 /// Where the watcher stands in its stream of changes. A snapshot saves the
@@ -48,11 +58,82 @@ pub struct Token {
     pub seq: u64,
 }
 
+/// A watcher's answer to what changed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Only these paths, relative to the root, changed since the token
+    /// asked about.
+    Changes { token: Token, paths: Vec<Vec<u8>> },
+    /// Anything may have changed: scan everything.
+    Rescan { token: Token },
+}
+
+impl Answer {
+    pub fn token(&self) -> &Token {
+        match self {
+            Answer::Changes { token, .. } | Answer::Rescan { token } => token,
+        }
+    }
+}
+
+/// A running watcher.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Status {
+    pub pid: u32,
+    pub token: Token,
+}
+
+/// How a watcher runs.
+pub struct Options {
+    /// The workspace's root.
+    pub root: PathBuf,
+    /// Exit after this long with no changes and no questions.
+    pub idle: Duration,
+    /// How long changes must pause before `on_settled` runs.
+    pub settle: Duration,
+    /// The longest `on_settled` waits while changes keep coming.
+    pub settle_at_most: Duration,
+    /// Runs once changes pause, such as to snapshot the workspace and record
+    /// the edit. Returns `false` to be run again later, such as when a
+    /// command is using the workspace.
+    pub on_settled: Option<Box<dyn FnMut() -> bool>>,
+}
+
+/// What changed since `since`. Windows has no watcher to answer.
+#[cfg(windows)]
+pub fn query(_workspace_dir: &Path, _since: Option<&Token>) -> Option<Answer> {
+    None
+}
+
+/// The workspace's watcher; Windows has none.
+#[cfg(windows)]
+pub fn status(_workspace_dir: &Path) -> Option<Status> {
+    None
+}
+
+/// Stops the workspace's watcher; Windows has none to stop.
+#[cfg(windows)]
+pub fn stop(_workspace_dir: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn serve(_options: Options) -> crate::error::Result<()> {
+    Err(crate::error::Error::Io {
+        context: "starting the watcher".to_owned(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the watcher isn't available on Windows yet",
+        ),
+    })
+}
+
 fn watch_dir(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(WATCH_DIR)
 }
 
 /// Where a watcher's socket is, and what must stay open to reach it there.
+#[cfg(unix)]
 struct SocketPath {
     path: PathBuf,
     /// On Linux, a deep workspace's watch directory, reached through
@@ -65,6 +146,7 @@ struct SocketPath {
 /// directory on Linux, or else is named for the workspace in a private
 /// `butter` directory in the user's runtime directory. `create` makes that
 /// directory, for the watcher; commands only look.
+#[cfg(unix)]
 fn socket_path(workspace_dir: &Path, create: bool) -> Option<SocketPath> {
     let dir = watch_dir(workspace_dir);
     if !is_private_dir(&dir) {
@@ -100,7 +182,7 @@ fn deep_socket_path(dir: &Path, _workspace_dir: &Path, _create: bool) -> Option<
 /// A socket path for a watch directory too deep to name directly: one named
 /// for the workspace in a private `butter` directory in the user's runtime
 /// directory.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn deep_socket_path(_dir: &Path, workspace_dir: &Path, create: bool) -> Option<SocketPath> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .or_else(|| std::env::var_os("TMPDIR"))
@@ -121,12 +203,8 @@ fn deep_socket_path(_dir: &Path, workspace_dir: &Path, create: bool) -> Option<S
 /// Whether `dir` is a directory, not a symlink, that only this user can
 /// reach, so nobody else can put a socket there.
 fn is_private_dir(dir: &Path) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    std::fs::symlink_metadata(dir).is_ok_and(|metadata| {
-        metadata.is_dir()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.permissions().mode() & 0o077 == 0
-    })
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|metadata| metadata.is_dir() && crate::sys::is_private(&metadata))
 }
 
 /// Writes a small file in the private directory `dir`, never through a
@@ -237,5 +315,5 @@ pub fn note_hook(workspace_dir: &Path) {
     mark(workspace_dir, HOOKED, "");
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

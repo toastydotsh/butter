@@ -748,5 +748,6 @@ pub(crate) fn move_workspace(
     Ok(())
 }
 
-#[cfg(test)]
+// These use symlinks, modes, and inodes.
+#[cfg(all(test, unix))]
 mod tests;

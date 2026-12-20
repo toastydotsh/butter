@@ -1347,11 +1347,7 @@ fn write_objects(repo: &Repo, writer: &mut PackWriter<File>, parts: &[&Part]) ->
 
 /// Creates a push pack file only you can read.
 fn create_pack_file(path: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    crate::sys::with_mode(fs::OpenOptions::new().write(true).create_new(true), 0o600)
         .open(path)
         .map_err(io_error(format!("writing {}", path.display())))
 }

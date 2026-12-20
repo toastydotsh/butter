@@ -17,6 +17,7 @@ pub mod review;
 pub mod revision;
 pub mod rewrite;
 pub mod sync;
+pub mod sys;
 pub mod timeline;
 pub mod trace;
 pub mod tree;

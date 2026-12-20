@@ -19,7 +19,9 @@ use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::protocol::{self, Request, Response};
 use super::watches::{self, Rewatch};
-use super::{SocketPath, Token, WATCH_DIR, is_private_dir, socket_path, watch_dir, write_private};
+use super::{
+    Options, SocketPath, Token, WATCH_DIR, is_private_dir, socket_path, watch_dir, write_private,
+};
 use crate::error::{Error, Result, io_error};
 use crate::repo::{REPO_DIR, create_private_dir_all, make_private, try_lock_file};
 
@@ -53,22 +55,6 @@ const REWATCH_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The failure marker's text when the system's watch limit was reached.
 pub(super) const WATCH_LIMIT: &str = "the system's limit on watched directories was reached";
-
-/// How a watcher runs.
-pub struct Options {
-    /// The workspace's root.
-    pub root: PathBuf,
-    /// Exit after this long with no changes and no questions.
-    pub idle: Duration,
-    /// How long changes must pause before `on_settled` runs.
-    pub settle: Duration,
-    /// The longest `on_settled` waits while changes keep coming.
-    pub settle_at_most: Duration,
-    /// Runs once changes pause, such as to snapshot the workspace and record
-    /// the edit. Returns `false` to be run again later, such as when a
-    /// command is using the workspace.
-    pub on_settled: Option<Box<dyn FnMut() -> bool>>,
-}
 
 /// What changed, as a stream of numbered changes.
 pub(super) struct Log {

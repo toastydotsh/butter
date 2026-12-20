@@ -369,11 +369,9 @@ pub fn reviews(repo: &Repo, commit: &Commit) -> Result<Vec<Review>> {
 
 /// Reads a regular file, never following a symlink or waiting on a pipe.
 pub(crate) fn read_signed_file(path: &Path) -> Option<String> {
-    use rustix::fs::{Mode, OFlags};
     use std::io::Read;
 
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    let file = crate::sys::open_no_follow(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -505,6 +503,14 @@ pub fn trust_root() -> TrustRoot {
     trust_root_at(Path::new(SYSTEM_CONFIG))
 }
 
+/// Windows has no root-owned system config, so reviewers come from the
+/// user's config.
+#[cfg(windows)]
+fn trust_root_at(_system: &Path) -> TrustRoot {
+    TrustRoot::User
+}
+
+#[cfg(unix)]
 fn trust_root_at(system: &Path) -> TrustRoot {
     use std::os::unix::fs::MetadataExt;
 
@@ -633,7 +639,7 @@ fn parse_reviewers(configs: &[ReviewerConfig], system: bool) -> Vec<Reviewer> {
 /// expanded.
 pub fn key_file(repo: &Repo) -> Option<PathBuf> {
     let path = repo.config().review.key.as_ref()?;
-    match (path.strip_prefix("~"), std::env::home_dir()) {
+    match (path.strip_prefix("~"), crate::sys::home_dir()) {
         (Ok(rest), Some(home)) => Some(home.join(rest)),
         _ => Some(path.clone()),
     }
@@ -978,6 +984,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_system_config_counts_only_if_only_root_can_change_it() {
         let dir = tempfile::tempdir().unwrap();
         let system = dir.path().join("butter.toml");

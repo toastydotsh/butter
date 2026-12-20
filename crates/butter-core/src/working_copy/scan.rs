@@ -1,11 +1,8 @@
 //! Turning the files on disk into a tree.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,13 +12,12 @@ use butter_store::store::MAX_BLOB_SIZE;
 use butter_store::{EntryKind, ObjectId, Store, Tree, TreeEntry};
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use rayon::prelude::*;
-use rustix::fs::{Mode, OFlags};
-use rustix::io::Errno;
 
 use super::state::{FileState, PreviousState, State};
 use crate::config::OVERRIDE_CONFIG_FILE;
 use crate::error::{Error, Result, io_error};
 use crate::large::Policy;
+use crate::sys::{self, os_str};
 use crate::tree::{MAX_DEPTH, MAX_PATH_LEN};
 
 /// Files modified this close to a scan may change again within the
@@ -273,11 +269,11 @@ pub fn scan_scope(
         if seen.contains(path) || known.contains_key(path) {
             continue;
         }
-        if let Ok(metadata) = fs::symlink_metadata(root.join(OsStr::from_bytes(path)))
+        if let Ok(metadata) = fs::symlink_metadata(root.join(os_str(path)))
             && metadata.is_file()
-            && metadata.nlink() > 1
+            && sys::links(&metadata) > 1
         {
-            linked.insert(metadata.ino());
+            linked.insert(sys::inode(&metadata));
         }
     }
     // An edit through a name recorded as linked, with all of the file's
@@ -316,8 +312,8 @@ pub fn scan_scope(
         if seen.contains(path) || known.contains_key(path) {
             continue;
         }
-        if let Ok(metadata) = fs::symlink_metadata(root.join(OsStr::from_bytes(path))) {
-            unvouched.insert(metadata.ino());
+        if let Ok(metadata) = fs::symlink_metadata(root.join(os_str(path))) {
+            unvouched.insert(sys::inode(&metadata));
         }
     }
     vouched.retain(|inode, _| !unvouched.contains(inode));
@@ -408,7 +404,7 @@ fn sort_by_size(policy: &Policy, root: &Path, found: &mut Vec<Found>, skipped: &
         let fits = file.size <= MAX_BLOB_SIZE && !(regular && policy.is_over_max(file.size));
         if !fits {
             skipped.push(Skipped {
-                path: root.join(OsStr::from_bytes(&file.path)),
+                path: root.join(os_str(&file.path)),
                 reason: "it's larger than `[large_files] max_mib`; name it in \
                          `[large_files] patterns` to keep it as a large file",
             });
@@ -446,7 +442,10 @@ fn to_read(
 ) -> (Vec<Found>, Vec<Update>) {
     let mut candidates = Vec::new();
     let mut relinked = Vec::new();
-    for file in found {
+    for mut file in found {
+        if let Some(known) = known.get(&file.path) {
+            keep_recorded_mode(known, &mut file);
+        }
         match known.get(&file.path) {
             Some(known)
                 if is_unchanged(Some(known), &file, racy_after)
@@ -466,6 +465,19 @@ fn to_read(
     (candidates, relinked)
 }
 
+/// Where file modes have no executable bit, a regular file keeps whether
+/// it was recorded as executable.
+fn keep_recorded_mode(known: &FileState, file: &mut Found) {
+    let regular = |kind: EntryKind| kind != EntryKind::Symlink && kind != EntryKind::Tree;
+    if !sys::EXECUTABLE_BITS && regular(known.kind) && regular(file.kind) {
+        let mode = match known.kind.is_executable() {
+            true => EntryKind::Executable,
+            false => EntryKind::File,
+        };
+        file.kind = mode.with_large(file.kind.is_large());
+    }
+}
+
 /// Fewer files than this are read on one thread; starting a thread pool
 /// costs more than it saves.
 const PARALLEL_FROM: usize = 64;
@@ -474,7 +486,7 @@ const PARALLEL_FROM: usize = 64;
 /// for one deleted since the walk found it.
 fn store_files(store: &Store, root: &Path, files: Vec<Found>) -> Result<Vec<Update>> {
     let store_one = |file: Found| {
-        let full_path = root.join(OsStr::from_bytes(&file.path));
+        let full_path = root.join(os_str(&file.path));
         let Some(id) = store_contents(store, &full_path, file.kind)? else {
             return Ok((file.path, None));
         };
@@ -507,9 +519,11 @@ fn stat_tracked(root: &Path, path: &[u8], found_inodes: &HashSet<u64>) -> Result
     if !parents_are_directories(root, path)? {
         return Ok(None);
     }
-    let full_path = root.join(OsStr::from_bytes(path));
+    let full_path = root.join(os_str(path));
     match fs::symlink_metadata(&full_path) {
-        Ok(metadata) if found_inodes.contains(&metadata.ino()) && !is_listed(&full_path)? => {
+        Ok(metadata)
+            if found_inodes.contains(&sys::inode(&metadata)) && !is_listed(&full_path)? =>
+        {
             Ok(None)
         }
         Ok(metadata) => Ok(describe(path.to_vec(), &metadata)),
@@ -544,7 +558,7 @@ fn parents_are_directories(root: &Path, path: &[u8]) -> Result<bool> {
     let mut dir = root.to_path_buf();
     let components: Vec<&[u8]> = path.split(|&byte| byte == b'/').collect();
     for component in &components[..components.len() - 1] {
-        dir.push(OsStr::from_bytes(component));
+        dir.push(os_str(component));
         match fs::symlink_metadata(&dir) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Ok(false),
@@ -574,7 +588,7 @@ fn describe(path: Vec<u8>, metadata: &Metadata) -> Option<Found> {
     let kind = if file_type.is_symlink() {
         EntryKind::Symlink
     } else if file_type.is_file() {
-        if metadata.permissions().mode() & 0o111 != 0 {
+        if sys::is_executable(metadata) {
             EntryKind::Executable
         } else {
             EntryKind::File
@@ -586,16 +600,10 @@ fn describe(path: Vec<u8>, metadata: &Metadata) -> Option<Found> {
         path,
         kind,
         size: metadata.len(),
-        mtime_ns: metadata
-            .mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(metadata.mtime_nsec()),
-        ctime_ns: metadata
-            .ctime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(metadata.ctime_nsec()),
-        inode: metadata.ino(),
-        links: metadata.nlink(),
+        mtime_ns: sys::mtime_ns(metadata),
+        ctime_ns: sys::ctime_ns(metadata),
+        inode: sys::inode(metadata),
+        links: sys::links(metadata),
     })
 }
 
@@ -618,7 +626,7 @@ fn store_contents(store: &Store, path: &Path, kind: EntryKind) -> Result<Option<
         Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
     };
     Ok(match contents {
-        Contents::Symlink(target) => Some(store.write_blob(target.as_bytes())?),
+        Contents::Symlink(target) => Some(store.write_blob(target.as_encoded_bytes())?),
         Contents::File(file) if kind.is_large() => Some(store.write_large_from(file)?.0),
         Contents::File(file) => Some(store.write_blob_from(file)?),
         Contents::Gone => None,
@@ -633,19 +641,14 @@ enum Contents {
 
 /// Whether reading a path failed because it's gone or became a symlink.
 fn is_gone(err: &io::Error) -> bool {
-    is_missing(err) || err.raw_os_error() == Some(Errno::LOOP.raw_os_error())
+    is_missing(err) || sys::is_symlink_error(err)
 }
 
 /// Opens a regular file without following a symlink or blocking on a FIFO
 /// that replaced it since the walk. Returns `None` if it isn't a regular
 /// file anymore.
 fn open_regular_file(path: &Path) -> io::Result<Option<fs::File>> {
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let file = fs::File::from(fd);
+    let file = sys::open_no_follow(path)?;
     Ok(file.metadata()?.is_file().then_some(file))
 }
 
@@ -681,17 +684,17 @@ fn walker(
                     .path()
                     .strip_prefix(&filter_root)
                     .unwrap_or(entry.path());
-                if !scope.reaches(relative.as_os_str().as_bytes()) {
+                if !scope.reaches(&sys::path_bytes(relative)) {
                     return false;
                 }
             }
-            if is_reserved_name(name.as_bytes()) {
+            if is_reserved_name(name.as_encoded_bytes()) {
                 return false;
             }
             if entry.depth() == 1 && name == OVERRIDE_CONFIG_FILE {
                 return false;
             }
-            let reason = if validate_name(name.as_bytes()).is_err() {
+            let reason = if validate_name(name.as_encoded_bytes()).is_err() {
                 "butter can't store its name"
             } else if entry.depth() > MAX_DEPTH
                 || entry.path().as_os_str().len() > root_len + 1 + MAX_PATH_LEN
@@ -716,6 +719,7 @@ fn walker(
 /// butter's, Git's, and jj's own, or only those at and under the paths in
 /// `under`, in one walk. Paths are relative to `root`. A directory that
 /// can't be read is listed, but not what's in it.
+#[cfg(unix)]
 pub fn directories(root: &Path, under: Option<&[Vec<u8>]>) -> Vec<Vec<u8>> {
     let scope = match under {
         Some([]) => return Vec::new(),
@@ -731,8 +735,8 @@ pub fn directories(root: &Path, under: Option<&[Vec<u8>]>) -> Vec<Vec<u8>> {
         let Ok(relative) = entry.path().strip_prefix(root) else {
             continue;
         };
-        let relative = relative.as_os_str().as_bytes();
-        if scope.as_ref().is_none_or(|scope| scope.covers(relative)) {
+        let relative = sys::path_bytes(relative);
+        if scope.as_ref().is_none_or(|scope| scope.covers(&relative)) {
             found.push(relative.to_vec());
         }
     }
@@ -753,7 +757,7 @@ fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipp
     let few = scope.as_ref().is_some_and(|scope| {
         scope.changed.len() < PARALLEL_FROM
             && scope.changed.iter().all(|path| {
-                !fs::symlink_metadata(root.join(OsStr::from_bytes(path)))
+                !fs::symlink_metadata(root.join(os_str(path)))
                     .is_ok_and(|metadata| metadata.is_dir())
             })
     });
@@ -831,7 +835,7 @@ impl ParallelVisitor for Collector<'_> {
             .expect("walked paths are inside the root");
         if self
             .scope
-            .is_some_and(|scope| !scope.covers(relative.as_os_str().as_bytes()))
+            .is_some_and(|scope| !scope.covers(&sys::path_bytes(relative)))
         {
             return WalkState::Continue;
         }
@@ -844,7 +848,7 @@ impl ParallelVisitor for Collector<'_> {
                 return self.fail(format!("reading {}", entry.path().display()));
             }
         };
-        if let Some(file) = describe(relative.as_os_str().as_bytes().to_vec(), &metadata) {
+        if let Some(file) = describe(sys::path_bytes(relative).into_owned(), &metadata) {
             self.local.push(file);
         }
         WalkState::Continue
@@ -962,7 +966,8 @@ pub fn update_tree(
     crate::tree::update(store, tree_id, &entries)
 }
 
-#[cfg(test)]
+// These use symlinks, modes, and inodes.
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::symlink;
 

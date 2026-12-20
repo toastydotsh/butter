@@ -1,7 +1,7 @@
 //! Adding, listing, and forgetting workspaces.
 
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+
 use std::path::{Path, PathBuf};
 
 use butter_store::durable::random_name;
@@ -37,7 +37,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// The folder that holds this repository's workspaces:
 /// `~/.butter/workspaces/<repository name>-<ID>`.
 pub fn workspaces_dir(repo: &Repo) -> Result<PathBuf> {
-    let home = std::env::home_dir()
+    let home = crate::sys::home_dir()
         .filter(|home| home.is_absolute())
         .ok_or_else(|| Error::Damaged("can't find your home directory".to_owned()))?;
     let repo_name: String = repo
@@ -89,14 +89,10 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
     }
     let workspaces = workspaces_dir(repo)?;
     let dir = workspaces.join(name);
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&workspaces)
-            .map_err(io_error(format!("creating {}", workspaces.display())))?;
-    }
+    crate::sys::dir_builder(0o700)
+        .recursive(true)
+        .create(&workspaces)
+        .map_err(io_error(format!("creating {}", workspaces.display())))?;
     // Workspace paths and agent names say what you work on.
     for dir in [
         workspaces.parent(),
@@ -150,7 +146,7 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
     fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
     let workspace = Workspace {
         commit: commit_id,
-        path: dir.as_os_str().as_bytes().to_vec(),
+        path: crate::sys::os_bytes(dir.as_os_str()).to_vec(),
         agent,
     };
     let own_name = repo.workspace_name().to_owned();
@@ -306,6 +302,11 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
         // Rename first, so a deletion that stops partway leaves nothing that
         // looks like the workspace. Later commands finish deleting it.
         let trash = dir.with_file_name(format!("{TRASH_PREFIX}{name}-{}", random_name()));
+        // Windows can't rename a directory while a file in it is open, so
+        // the lock goes first there. The view no longer lists the
+        // workspace, so no command can start in it meanwhile.
+        #[cfg(windows)]
+        drop(held.take());
         fs::rename(&dir, &trash).map_err(io_error(format!("moving {}", dir.display())))?;
         drop(held);
         fs::remove_dir_all(&trash).map_err(io_error(format!("deleting {}", trash.display())))?;

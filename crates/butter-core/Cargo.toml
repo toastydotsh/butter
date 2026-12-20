@@ -16,9 +16,7 @@ icu_normalizer.workspace = true
 ed25519-dalek = { workspace = true, optional = true }
 ignore.workspace = true
 jiff.workspace = true
-notify.workspace = true
 rayon.workspace = true
-rustix = { workspace = true, features = ["event", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
@@ -26,6 +24,10 @@ ssh-key.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 url.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+notify.workspace = true
+rustix = { workspace = true, features = ["event", "process"] }
 
 [features]
 # A software stand-in for a security key, for tests.
