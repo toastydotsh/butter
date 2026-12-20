@@ -130,8 +130,6 @@ config.
 Every command takes `-R PATH` to work on the repository containing `PATH`
 instead of the current directory.
 
-butter ignores files matched by `.gitignore` and `.butterignore` files.
-
 ### Agent timelines
 
 butter records what agents do in each change's timeline: your prompts, their
