@@ -116,8 +116,8 @@ No command changes another workspace's working copy. If you rewrite a commit
 another workspace builds on, that workspace stays on the old version until it
 moves itself. Undo and redo only affect the workspace you run them in.
 
-To make `butter w cd NAME` work, add the shell integration to your shell's
-config:
+`butter setup` adds the shell integration that makes `butter w cd NAME` work,
+for the shells you choose. To add it yourself instead:
 
 ```sh
 eval "$(butter shell init zsh)"     # zsh; use bash for bash
