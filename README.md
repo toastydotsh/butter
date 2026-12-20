@@ -52,7 +52,7 @@ Pi [[open a PR or Issue](https://github.com/toastydotsh/butter/issues/new) if
 you want to see yours listed!]) and whether to add butter's hooks, also which
 shells to add integration and completions to.
 
-| Command | What it does |
+| Command | Action |
 | --- | --- |
 | `butter init [PATH]` | Create a repository |
 | `butter status` | Show the working copy's changes and its parent |
@@ -200,7 +200,7 @@ The repository includes a Nix flake for Linux (x86_64, aarch64) and Apple
 silicon Macs. It provides the toolchain, mold, and these commands, which work
 from any directory in the checkout:
 
-| Command | What it does |
+| Command | Action |
 | --- | --- |
 | `nix run . -- ARGS` | Build and run the packaged `butter` |
 | `nix build` | Build the package into `./result` and run its tests |
