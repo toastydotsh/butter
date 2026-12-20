@@ -24,13 +24,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(visible_alias = "a")]
     Abandon(commands::rewrite::AbandonArgs),
+    #[command(visible_alias = "abs")]
     Absorb(commands::rewrite::AbsorbArgs),
     Agents(commands::agents::Args),
     Bookmark(commands::bookmark::Args),
     Clone(commands::sync::CloneArgs),
+    #[command(visible_aliases = ["d", "desc"])]
     Describe(commands::describe::Args),
     Diff(commands::diff::Args),
+    #[command(visible_alias = "e")]
     Edit(commands::rewrite::EditArgs),
     Fetch(commands::sync::FetchArgs),
     Gc(commands::gc::Args),
@@ -39,24 +43,32 @@ enum Command {
     Large(commands::large::Args),
     Log(commands::log::Args),
     Mark(commands::note::MarkArgs),
+    #[command(visible_alias = "n")]
     New(commands::new::Args),
     Note(commands::note::NoteArgs),
     Op(commands::op::Args),
+    #[command(visible_alias = "p")]
     Peek(commands::peek::Args),
     Push(commands::sync::PushArgs),
     Rebase(commands::rewrite::RebaseArgs),
     Redact(commands::redact::RedactArgs),
+    #[command(visible_alias = "U")]
     Redo(commands::redo::Args),
+    #[command(visible_aliases = ["tag", "rel"])]
     Release(commands::release::Args),
     Remote(commands::sync::RemoteArgs),
     RemoveFile(commands::redact::RemoveFileArgs),
     Review(commands::review::Args),
     Setup(commands::setup::Args),
     Shell(commands::shell::Args),
+    #[command(visible_alias = "sq")]
     Squash(commands::rewrite::SquashArgs),
+    #[command(visible_alias = "s")]
     Status(commands::status::Args),
+    #[command(visible_alias = "tl")]
     Timeline(commands::timeline::Args),
     Trust(commands::trust::Args),
+    #[command(visible_alias = "u")]
     Undo(commands::undo::Args),
     Unredact(commands::redact::UnredactArgs),
     Verify(commands::verify::Args),

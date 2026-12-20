@@ -87,7 +87,23 @@ shells to add integration and completions to.
 | `butter note TEXT` / `butter mark LABEL` | Add a summary or a marker to the timeline |
 | `butter hook setup HARNESS` | Print how to record Claude Code, Codex, OpenCode, or Pi sessions |
 
-`butter w` is short for `butter workspace`.
+Common commands have short names:
+
+| Short | Command |
+| --- | --- |
+| `s` | `status` |
+| `d`, `desc` | `describe` |
+| `n` | `new` |
+| `e` | `edit` |
+| `sq` | `squash` |
+| `abs` | `absorb` |
+| `a` | `abandon` |
+| `u` | `undo` |
+| `U` | `redo` |
+| `w` | `workspace` |
+| `p` | `peek` |
+| `tl` | `timeline` |
+| `tag`, `rel` | `release` |
 
 ### Workspaces
 
