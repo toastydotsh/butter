@@ -1,0 +1,2 @@
+# Test vectors and snapshots compare bytes, so every checkout keeps LF.
+* text=auto eol=lf
