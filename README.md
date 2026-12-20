@@ -6,6 +6,24 @@ what's planned.
 
 butter is early. Milestone 1, the local core, is in progress.
 
+## Install
+
+On Linux or macOS:
+
+```sh
+curl -fsSL https://butter-vcs.com/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://butter-vcs.com/install.ps1 | iex
+```
+
+Or download an archive from the
+[releases](https://github.com/toastydotsh/butter/releases). There are builds
+for Linux and Windows on x86_64 and ARM64, and for macOS on Apple silicon.
+
 ## Build and run
 
 You need a Rust toolchain, version 1.89 or later.
@@ -15,7 +33,10 @@ cargo build --release
 ./target/release/butter --help
 ```
 
-butter supports Linux and macOS. So far it's only tested on Linux.
+butter runs on Linux, macOS, and Windows. On Windows there's no filesystem
+watcher yet, so each command scans the working copy; files keep the
+executable bit they were recorded with; and checking out a symlink needs
+Developer Mode.
 
 On Linux, butter's development setup links with [mold](https://github.com/rui314/mold)
 for faster builds. It's optional; see [Linking with mold](#linking-with-mold).
