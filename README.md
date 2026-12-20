@@ -43,11 +43,14 @@ for faster builds. It's optional; see [Linking with mold](#linking-with-mold).
 
 ## Usage
 
-`butter` is also installed as `btr`, for short.
+`butter` is also installed as `btr`, because all cool tools need to fit
+within 3 characters.
 
 Run `butter setup` to set butter up on your machine. It asks for your name
 and email, which agent harnesses you use (Claude Code, Codex, OpenCode, or
-Pi) and whether to add butter's hooks to them, which shells to add
+Pi [[open a PR or Issue](https://github.com/toastydotsh/butter/issues/new) if
+you want to see yours listed!]) and whether to add butter's hooks to them,
+which shells to add
 integration and completions to, and which SSH key to sign in to hosts
 with.
 It shows what it will change before changing anything, and keeps a copy
