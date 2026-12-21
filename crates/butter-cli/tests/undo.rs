@@ -2,6 +2,12 @@ mod common;
 
 use common::TestRepo;
 
+/// Whether the log lists a commit titled `title`, wherever the graph puts it.
+fn has_title(log: &str, title: &str) -> bool {
+    log.lines()
+        .any(|line| line.ends_with(&format!("  {title}")))
+}
+
 #[test]
 fn undo_steps_back_through_operations() {
     let repo = TestRepo::new();
@@ -19,7 +25,7 @@ fn undo_steps_back_through_operations() {
     let output = repo.butter(&["undo"]);
     assert!(output.contains("new empty commit"), "{output}");
     let log = repo.butter(&["log"]);
-    assert!(log.contains("│  First"), "{log}");
+    assert!(has_title(&log, "First"), "{log}");
     assert_eq!(log.lines().count(), 3, "{log}");
 
     let output = repo.butter(&["undo"]);
@@ -62,7 +68,7 @@ fn redo_reverses_undo() {
     assert!(!repo.butter(&["log"]).contains("One"));
     let output = repo.butter(&["redo"]);
     assert!(output.starts_with("Redid what operation "), "{output}");
-    assert!(repo.butter(&["log"]).contains("│  One"));
+    assert!(has_title(&repo.butter(&["log"]), "One"));
     assert_eq!(repo.read("file"), "one");
 
     let error = repo.butter_fails(&["redo"]);
@@ -96,7 +102,7 @@ fn undo_only_affects_the_current_workspace() {
     let output = repo.butter(&["undo"]);
     assert!(output.contains("describe commit"), "{output}");
     let log = repo.butter(&["log"]);
-    assert!(log.contains("│  Agent work"), "{log}");
+    assert!(has_title(&log, "Agent work"), "{log}");
     assert!(!log.contains("Human work"), "{log}");
     assert_eq!(repo.read("human.txt"), "human work");
 

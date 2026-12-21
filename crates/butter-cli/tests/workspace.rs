@@ -27,6 +27,22 @@ fn change_id(line: &str) -> String {
     line.split_whitespace().nth(1).unwrap().to_owned()
 }
 
+/// The change IDs `butter log --json` lists in `dir`, with whether each is
+/// that workspace's working copy.
+fn logged_changes(repo: &TestRepo, dir: &std::path::Path) -> Vec<(String, bool)> {
+    let log: Vec<serde_json::Value> =
+        serde_json::from_str(&repo.butter_in(dir, &["log", "--json"])).unwrap();
+    log.iter()
+        .filter(|entry| entry["root"] == false)
+        .map(|entry| {
+            (
+                entry["change_id"].as_str().unwrap().to_owned(),
+                entry["working_copy"] == true,
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn add_checks_out_the_current_commit_in_a_new_directory() {
     let repo = TestRepo::new();
@@ -147,13 +163,10 @@ fn rewrites_leave_other_workspaces_on_the_old_version() {
     assert!(agent.contains("Parent commit (@-): "), "{agent}");
     assert!(!agent.contains("Shared work"), "{agent}");
 
-    let agent_log = repo.butter_in(&path, &["log"]);
-    let agent_change = change_id(
-        agent_log
-            .lines()
-            .find(|line| line.starts_with("@  "))
-            .unwrap(),
-    );
+    let (agent_change, _) = logged_changes(&repo, &path)
+        .into_iter()
+        .find(|(_, working_copy)| *working_copy)
+        .unwrap();
     let error = repo.butter_fails(&["describe", &agent_change, "-m", "Hijack"]);
     assert!(
         error.contains("working copy of workspace \"agent1\""),
@@ -176,11 +189,9 @@ fn forget_keeps_changed_work_and_can_delete_the_directory() {
     assert!(!repo.butter(&["workspace", "list"]).contains("agent1"));
 
     // The agent's unrecorded file was snapshotted before the delete.
-    let log = repo.butter(&["log"]);
-    let agent_change = log
-        .lines()
-        .find(|line| line.starts_with("○  "))
-        .map(change_id)
+    let (agent_change, _) = logged_changes(&repo, &repo.root)
+        .into_iter()
+        .find(|(_, working_copy)| !*working_copy)
         .expect("the agent's commit is still in the log");
     let diff = repo.butter(&["diff", "-r", &agent_change, "--summary"]);
     assert_eq!(diff, "A result.txt\n");
