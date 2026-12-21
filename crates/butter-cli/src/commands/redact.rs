@@ -1,3 +1,5 @@
+use std::io::{IsTerminal, Write};
+
 use anyhow::Result;
 use butter_core::revision::resolve;
 use butter_core::{redaction, removal};
@@ -47,7 +49,7 @@ pub struct UnredactArgs {
     rule: String,
 
     /// Which of the rule's findings in the event, counting from 1, when it
-    /// found more than one.
+    /// found more than one. From a terminal, butter asks.
     #[arg(long)]
     which: Option<usize>,
 }
@@ -151,6 +153,23 @@ fn redact_on_host(
     Ok(())
 }
 
+/// Asks which of `count` findings to show, until the answer is one of them.
+fn ask_which(count: usize) -> Result<usize> {
+    loop {
+        eprint!("Which one isn't a secret (1-{count})? ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer)? == 0 {
+            anyhow::bail!("no finding chosen");
+        }
+        if let Ok(which) = answer.trim().parse::<usize>()
+            && (1..=count).contains(&which)
+        {
+            return Ok(which);
+        }
+    }
+}
+
 pub fn unredact(global: &ui::Global, args: UnredactArgs) -> Result<()> {
     let repo = ui::open_repo_for_reading(global)?;
     let change = repo
@@ -166,6 +185,18 @@ pub fn unredact(global: &ui::Global, args: UnredactArgs) -> Result<()> {
         ),
         ([only], None) => only.clone(),
         (_, Some(which)) if (1..=found.len()).contains(&which) => found[which - 1].clone(),
+        (_, None) if std::io::stdin().is_terminal() => {
+            eprintln!(
+                "rule {} found {} things in event #{}:",
+                ui::printable(&args.rule),
+                found.len(),
+                args.event
+            );
+            for (index, text) in found.iter().enumerate() {
+                eprintln!("  {}: {}", index + 1, ui::printable(text));
+            }
+            found[ask_which(found.len())? - 1].clone()
+        }
         _ => {
             let mut message = format!(
                 "rule {} found {} things in event #{}; choose one with --which:",
