@@ -91,10 +91,25 @@ fn blob(mark: u32, contents: &str) -> String {
     format!("blob\nmark :{mark}\n{}\n", data(contents))
 }
 
+/// A name that needs quoting in a fast-import stream. Git refuses it on
+/// Windows, where no file can be named so.
+const ODD_NAME: Option<&str> = if cfg!(windows) {
+    None
+} else {
+    Some("odd \"name\"\nwith a line break")
+};
+
 /// History with a merge, two roots, a lightweight and an annotated tag, a
 /// symlink, an executable, a file that becomes a directory and the
-/// reverse, and a path that needs quoting.
+/// reverse, and, except on Windows, a path that needs quoting.
 fn varied_history() -> String {
+    let odd = match ODD_NAME {
+        Some(name) => {
+            let quoted = String::from_utf8(quote_path(name.as_bytes())).unwrap();
+            format!("M 100644 :1 {quoted}\n")
+        }
+        None => String::new(),
+    };
     [
         blob(1, "hello\n"),
         blob(2, "#!/bin/sh\n"),
@@ -104,8 +119,10 @@ fn varied_history() -> String {
             "refs/heads/main",
             10,
             "First\n\nWith a body.\n",
-            "M 100644 :1 hello.txt\nM 100755 :2 bin/run\nM 120000 :3 link\n\
-             M 100644 :1 \"odd \\\"name\\\"\\nwith a line break\"\nM 100644 :1 x\n",
+            &format!(
+                "M 100644 :1 hello.txt\nM 100755 :2 bin/run\nM 120000 :3 link\n\
+                 {odd}M 100644 :1 x\n"
+            ),
         ),
         commit(
             "refs/heads/main",
@@ -219,17 +236,10 @@ fn an_import_records_branches_tags_and_files_as_butter_has_them() {
         .keys()
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect();
-    assert_eq!(
-        names,
-        [
-            "hello.txt",
-            "link",
-            "odd \"name\"\nwith a line break",
-            "renamed",
-            "side.txt",
-            "x/inside"
-        ]
-    );
+    let mut expected = vec!["hello.txt", "link", "renamed", "side.txt", "x/inside"];
+    expected.extend(ODD_NAME);
+    expected.sort();
+    assert_eq!(names, expected);
     assert_eq!(files[&b"link"[..]].kind, EntryKind::Symlink);
     assert_eq!(files[&b"renamed"[..]].kind, EntryKind::Executable);
 
