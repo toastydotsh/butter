@@ -42,6 +42,9 @@ pub const DEFAULT_WORKSPACE: &str = "default";
 const OP_HEAD_FILE: &str = "op_head";
 const OP_LOCK_FILE: &str = "op_lock";
 const REPO_ID_FILE: &str = "repo_id";
+/// Present while `butter import git` fills a new repository, so one that
+/// was stopped partway is never taken for a finished one.
+pub(crate) const IMPORTING_FILE: &str = "importing";
 const REPO_POINTER_FILE: &str = "repo";
 const WORKSPACE_NAME_FILE: &str = "workspace";
 const WORKSPACE_LOCK_FILE: &str = "working_copy/lock";
@@ -229,6 +232,9 @@ impl Repo {
             }
         };
 
+        if repo_dir.join(IMPORTING_FILE).exists() {
+            return Err(Error::IncompleteImport(root));
+        }
         // Read before the log, so a collection after this point is noticed
         // when this command records anything.
         let gc_mark = crate::gc::read_mark(&repo_dir);

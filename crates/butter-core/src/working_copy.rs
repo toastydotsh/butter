@@ -692,6 +692,40 @@ fn finish_checkout(repo: &Repo, journal: &Journal, expect: Expect) -> Result<()>
     Journal::remove(repo.workspace_dir())
 }
 
+/// Records that the files on disk are `tree`'s, as another tool such as
+/// Git wrote them, without reading them. The next snapshot reads each one
+/// again and records only what differs, and `tree`'s files stay tracked even
+/// where an ignore rule matches them. The working-copy commit isn't changed:
+/// the caller moves it to one with that tree next.
+pub(crate) fn adopt(repo: &Repo, tree: ObjectId) -> Result<()> {
+    repo.check_locked("recording the files")?;
+    let state = State::load(repo.workspace_dir())?;
+    let files = crate::tree::flatten(repo.store(), &tree)?
+        .into_iter()
+        .map(|(path, file)| {
+            // No file on disk has inode 0 and the epoch's times, so none
+            // looks unchanged.
+            let unread = FileState {
+                kind: file.kind,
+                size: file.large.map_or(0, |large| large.size),
+                mtime_ns: 0,
+                ctime_ns: 0,
+                inode: 0,
+                id: file.id,
+                linked: false,
+            };
+            (path, unread)
+        })
+        .collect();
+    State {
+        commit_id: state.commit_id,
+        tree_id: tree,
+        snapshot_time_ns: state.snapshot_time_ns,
+        files,
+    }
+    .save(repo.workspace_dir())
+}
+
 /// Records that the working copy now belongs to the view's working-copy
 /// commit, after an operation that changed the commit but not its tree.
 pub(crate) fn record_unchanged_tree(repo: &Repo) -> Result<()> {

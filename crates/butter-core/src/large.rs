@@ -78,6 +78,12 @@ impl Policy {
         {
             return true;
         }
+        self.is_large_size(size)
+    }
+
+    /// Whether the size rule alone makes a file of `size` bytes a large
+    /// file, wherever it is.
+    pub fn is_large_size(&self, size: u64) -> bool {
         self.threshold
             .is_some_and(|threshold| size >= threshold && size <= self.max)
     }

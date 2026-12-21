@@ -6,6 +6,7 @@
   pkg-config,
   aws-lc,
   zstd,
+  git,
 }:
 
 let
@@ -39,6 +40,8 @@ rustPlatform.buildRustPackage {
     aws-lc
     zstd
   ];
+  # The tests of `butter import git` and `butter export git` run Git.
+  nativeCheckInputs = [ git ];
 
   # Completions for butter and its short name, btr, each in a file of its
   # own, as bash and zsh load them by name. And on Linux, the polkit action

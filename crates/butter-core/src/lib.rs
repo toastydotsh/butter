@@ -6,6 +6,7 @@ pub mod config;
 pub mod diff;
 pub mod error;
 pub mod gc;
+pub mod git;
 pub mod large;
 pub mod merge;
 pub mod operation;

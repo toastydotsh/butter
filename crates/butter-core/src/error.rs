@@ -27,6 +27,11 @@ pub enum Error {
          delete its .butter directory and run `butter init` again"
     )]
     IncompleteInit(PathBuf),
+    #[error(
+        "the import into {0} was stopped partway; delete its .butter directory and run \
+         `butter import git` again"
+    )]
+    IncompleteImport(PathBuf),
     #[error("the repository is damaged: {0}")]
     Damaged(String),
     #[error("revision {0:?} doesn't match any commit")]
@@ -72,6 +77,8 @@ pub enum Error {
     Sync(String),
     #[error("{0}")]
     Watch(String),
+    #[error("{0}")]
+    Git(String),
     #[error("{}", host_message(*.status, .code, .message))]
     Host {
         status: u16,
