@@ -205,12 +205,19 @@ fn importing_then_exporting_gives_back_the_same_commits() {
             scratch.git(&source, &["rev-parse", tag])
         );
     }
-    // A new, empty directory gets main's files.
-    assert_eq!(scratch.git(&target, &["status", "--porcelain"]), "");
-    assert_eq!(
-        fs::read_to_string(target.join("side.txt")).unwrap(),
-        "side\n"
-    );
+    // A new, empty directory gets main's files. Git checked them out with
+    // the system's config, such as Windows' line endings, so it's asked
+    // with that config too.
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&target)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+    let side = fs::read_to_string(target.join("side.txt")).unwrap();
+    assert_eq!(side.trim_end(), "side");
     assert!(
         !scratch
             .git(&target, &["for-each-ref", "refs/butter"])
