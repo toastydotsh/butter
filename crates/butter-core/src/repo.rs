@@ -105,6 +105,7 @@ impl Repo {
         }
         let config = config::load(root, global_config)?;
         create_private_dir(&dir)?;
+        hide_from_git(&dir)?;
         let store = Store::init(&dir.join("store"))?;
         create_repo_id(&dir)?;
 
@@ -676,6 +677,17 @@ pub(crate) fn create_workspace_dir(
     crate::working_copy::start_checkout(&dir, empty_tree_id(), tree_id, commit_id)
 }
 
+/// Writes a `.gitignore` that ignores everything in the repository's
+/// `.butter`, if it has none, so a Git repository in the same directory never
+/// tracks it.
+pub fn hide_from_git(repo_dir: &Path) -> Result<()> {
+    let path = repo_dir.join(".gitignore");
+    if path.exists() {
+        return Ok(());
+    }
+    write_atomic(&path, b"*\n").map_err(io_error(format!("writing {}", path.display())))
+}
+
 pub fn empty_tree_id() -> ObjectId {
     Tree::empty_id()
 }
@@ -964,6 +976,14 @@ mod tests {
         let commit = repo.read_commit(&commit_id).unwrap();
         assert_eq!(commit.parents, vec![ObjectId::ROOT]);
         assert_eq!(commit.tree, empty_tree_id());
+    }
+
+    #[test]
+    fn init_hides_the_repository_from_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let ignore = fs::read_to_string(repo.repo_dir().join(".gitignore")).unwrap();
+        assert_eq!(ignore, "*\n");
     }
 
     #[test]
