@@ -101,6 +101,22 @@ fn flatten_into(
 /// gone.
 type Changes<'a> = Vec<(&'a [u8], Option<FileEntry>)>;
 
+/// Where [`update_in`] reads and writes trees.
+pub trait Trees {
+    fn read_tree(&mut self, id: &ObjectId) -> Result<Tree>;
+    fn write_tree(&mut self, tree: &Tree) -> Result<ObjectId>;
+}
+
+impl Trees for &Store {
+    fn read_tree(&mut self, id: &ObjectId) -> Result<Tree> {
+        Ok(self.read(id)?)
+    }
+
+    fn write_tree(&mut self, tree: &Tree) -> Result<ObjectId> {
+        Ok(self.write(tree)?)
+    }
+}
+
 /// The tree `tree_id` with `changes` applied, each a file's new entry or
 /// `None` once it's gone, writing only the trees on the way to them; every
 /// other subtree is reused as it is. Directories left empty disappear. A
@@ -111,23 +127,32 @@ pub fn update(
     tree_id: &ObjectId,
     changes: &BTreeMap<Vec<u8>, Option<FileEntry>>,
 ) -> Result<ObjectId> {
+    update_in(&mut &*store, tree_id, changes)
+}
+
+/// Like [`update`], reading and writing trees through `trees`.
+pub fn update_in(
+    trees: &mut dyn Trees,
+    tree_id: &ObjectId,
+    changes: &BTreeMap<Vec<u8>, Option<FileEntry>>,
+) -> Result<ObjectId> {
     let changes: Changes = changes
         .iter()
         .map(|(path, change)| (path.as_slice(), *change))
         .collect();
-    Ok(update_dir(store, Some(tree_id), &changes)?.unwrap_or_else(Tree::empty_id))
+    Ok(update_dir(trees, Some(tree_id), &changes)?.unwrap_or_else(Tree::empty_id))
 }
 
 /// Applies `changes`, paths relative to the directory, to the tree `old`,
 /// or to an empty directory. Returns `None` if the result is empty.
 fn update_dir(
-    store: &Store,
+    trees: &mut dyn Trees,
     old: Option<&ObjectId>,
     changes: &[(&[u8], Option<FileEntry>)],
 ) -> Result<Option<ObjectId>> {
     let mut entries: BTreeMap<Vec<u8>, TreeEntry> = match old {
-        Some(id) => store
-            .read::<Tree>(id)?
+        Some(id) => trees
+            .read_tree(id)?
             .entries()
             .iter()
             .map(|entry| (entry.name.clone(), entry.clone()))
@@ -170,7 +195,7 @@ fn update_dir(
             .get(name)
             .filter(|entry| entry.kind == EntryKind::Tree)
             .map(|entry| entry.id);
-        match update_dir(store, old_subtree.as_ref(), &changes)? {
+        match update_dir(trees, old_subtree.as_ref(), &changes)? {
             Some(id) => {
                 let entry = TreeEntry {
                     name: name.to_vec(),
@@ -195,7 +220,7 @@ fn update_dir(
     }
     let tree = Tree::new(entries.into_values().collect())
         .map_err(|err| Error::Damaged(err.to_string()))?;
-    Ok(Some(store.write(&tree)?))
+    Ok(Some(trees.write_tree(&tree)?))
 }
 
 /// The entry at `path` in a tree, a file's or a directory's, if any.
