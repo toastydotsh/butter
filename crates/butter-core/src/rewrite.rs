@@ -566,14 +566,24 @@ pub fn execute_in(
         .filter(|new| !built_on.contains(new))
         .copied()
         .collect();
-    // A dropped commit's parent is a head only if nothing is left on it,
-    // since snapshots take a working copy that's a head to have no
+    // A commit something moved off, as a dropped commit's parent or the old
+    // parent of one rebased elsewhere, is a head only if nothing is left on
+    // it, since snapshots take a working copy that's a head to have no
     // descendants.
     let mut freed: Vec<ObjectId> = out
         .abandoned
         .values()
         .flatten()
-        .filter(|parent| **parent != ObjectId::ROOT)
+        .chain(
+            out.replaced
+                .keys()
+                .flat_map(|old| by_id[old].parents.iter()),
+        )
+        .filter(|parent| {
+            **parent != ObjectId::ROOT
+                && !out.abandoned.contains_key(parent)
+                && !out.replaced.contains_key(parent)
+        })
         .copied()
         .collect();
     freed.sort();

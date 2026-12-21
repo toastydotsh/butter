@@ -375,6 +375,31 @@ fn moving_away_what_was_built_on_an_edited_commit_keeps_it_visible() {
     );
 }
 #[test]
+fn the_commit_a_rebase_moves_off_stays_visible() {
+    let repo = TestRepo::new();
+    for name in ["a", "b", "c"] {
+        repo.write(&format!("{name}.txt"), "x\n");
+        repo.butter(&["describe", "-m", name]);
+        if name != "c" {
+            repo.butter(&["new"]);
+        }
+    }
+    let a = change(&repo, "@--");
+    let b = change(&repo, "@-");
+    repo.butter(&["rebase", "-s", "@", "-d", &a]);
+    let log = repo.butter(&["log"]);
+    assert!(log.contains(&b[..8]), "{log}");
+    assert_eq!(change(&repo, &b[..8]), b);
+
+    // Moving one commit off the middle of a stack leaves its parent visible
+    // too, now with nothing on it.
+    repo.butter(&["undo"]);
+    repo.butter(&["rebase", "-r", &b, "-d", "root"]);
+    let log = repo.butter(&["log"]);
+    assert!(log.contains(&a[..8]) && log.contains(&b[..8]), "{log}");
+}
+
+#[test]
 fn descendants_follow_an_edit_after_an_abandon_or_squash() {
     // Abandoning the two commits between leaves the working copy on `add f`.
     let repo = stack();
