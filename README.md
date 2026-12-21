@@ -55,6 +55,8 @@ shells to add integration and completions to.
 | Command | Action |
 | --- | --- |
 | `butter init [PATH]` | Create a repository |
+| `butter import git [PATH]` | Create a repository from a Git repository, beside its `.git` |
+| `butter export git [PATH]` | Write bookmarks and releases to Git as branches and tags |
 | `butter status` | Show the working copy's changes and its parent |
 | `butter diff [-r REV] [--summary]` | Show the changes a commit made |
 | `butter describe [REV] [-m MESSAGE \| --stdin]` | Set a commit's description; without `-m` or `--stdin`, in `$BUTTER_EDITOR`, `$VISUAL`, or `$EDITOR` |
@@ -155,6 +157,20 @@ reviewed it. Signing needs proof that a person, not an agent, approved it:
 The people whose reviews count are listed in `/etc/butter/butter.toml`,
 which only root can change. `butter trust add <agent>` lets an agent's work
 skip review. See `docs/design.md` for the details.
+
+### Moving between Git and butter
+
+`butter import git` creates a butter repository from the Git repository
+it's run in: branches become bookmarks, tags become releases, and changes
+Git hasn't committed land in the working copy. `butter export git` goes
+the other way, writing bookmarks as branches and releases as tags. Both
+need `git` installed, and both are one way: nothing keeps the two in sync.
+
+An export is lossy. Git has no change IDs, timelines, reviews, or trust
+grants, commits no bookmark or release leads to are left out, and Git's
+branches and tags of the same names are replaced. Once either finishes, it
+asks whether to delete the old `.git` or `.butter`; the answer defaults to
+no.
 
 ### Bookmarks and sync
 

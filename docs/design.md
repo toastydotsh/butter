@@ -22,13 +22,13 @@ what they produced.
    butter can prove it.
 5. Butter pushes to and fetches from hosts using an open spec over HTTPS.
    toasty.sh will be the reference host, and any other host can implement it.
-6. A separate tool can convert butter history to Git, so repositories can
-   sync with hosts such as GitHub and GitLab.
+6. `butter import git` and `butter export git` convert a repository's
+   history from and to Git, so a project can move between them.
 
 ## Non-goals
 
-- Using Git as the storage format, or converting to and from Git in this
-  repository.
+- Using Git as the storage format, or syncing with Git hosts such as GitHub
+  and GitLab.
 - Restricting what agents may edit. The one enforced rule is that agents
   cannot mark work as reviewed.
 
@@ -168,7 +168,9 @@ syntax. Where they disagree, `.butterignore` wins. A file that is already
 tracked stays tracked when an ignore rule later matches it.
 
 Butter never tracks `.butter`, `.git`, or `.jj` directories, or the
-repository's `.butter.override.toml`.
+repository's `.butter.override.toml`. `butter init` writes a `.gitignore`
+of `*` into `.butter`, so a Git repository in the same directory never
+tracks it either.
 
 ### Timelines
 
@@ -673,9 +675,48 @@ The toasty.sh host is written in Go from the spec, and the test vectors in
 
 ## Git conversion
 
-Syncing with Git hosts and importing Git repositories belong to a separate
-tool, not this repository. Butter's job is to never store history that such a
-tool can't convert to Git:
+`butter import git` and `butter export git` convert history in place,
+beside the other system's directory. Git's own `git fast-export` and
+`git fast-import` read and write its objects, and butter reads and writes
+only their text stream, so both need `git` on the PATH. Each is one way:
+nothing keeps the two in sync afterwards.
+
+- **Import** creates a butter repository beside `.git`. Local branches
+  become bookmarks, and tags become releases, an annotated tag's with its
+  tagger and message. The working copy starts on the commit `HEAD` names,
+  and the files on disk are recorded as they are, so changes Git hasn't
+  committed become the working copy's. Git's repository and the files
+  aren't changed. Change IDs come from Git's commit IDs, so importing the
+  same history again gives the same ones. Files the `[large_files]` rules
+  name become large files. What butter can't track is left out with a
+  warning: submodules, paths through `.butter`, `.git`, or `.jj`, files
+  over `max_mib`, and names butter doesn't allow, and a branch or tag
+  butter can't name, whose commits stay visible all the same. Commit and
+  tag signatures are dropped. An import stopped partway leaves a marker in
+  `.butter`, so no command takes it for a finished repository. When the
+  working copy records changes Git doesn't show, as from line-ending
+  conversion, filters, or `.git/info/exclude`, the import names them.
+- **Export** writes each bookmark as a branch and each release as an
+  annotated tag, with the commits they lead to, and creates the Git
+  repository if there's none. It's lossy: change IDs, timelines, reviews,
+  trust grants, and release signatures have no place in Git, commits no
+  bookmark or release leads to are left out, and times lose their
+  milliseconds. Branches and tags of the same names are replaced, and refs
+  Git can't hold together, such as `a` beside `a/b`, are refused before
+  anything is written. Large files are written as ordinary files. When the
+  branch Git has checked out moves, Git's index is reset to it, and the
+  files are left alone, unless the export made a new repository in an
+  empty directory, which gets the files too.
+
+Afterwards, on a terminal, each asks whether to delete the other system's
+directory, naming what it holds that wasn't converted. The answer defaults
+to no. It isn't asked when anything was left out: after an import, a file,
+branch, or tag butter couldn't take, or a `.git` with linked worktrees,
+submodules, or Git LFS objects; after an export, commits no bookmark or
+release leads to, a bookmark or release Git couldn't name, an export
+elsewhere, or other workspaces.
+
+Butter never stores history that Git can't hold:
 
 - File modes are limited to ones Git has: regular, executable, symlink, and
   directory.
@@ -683,8 +724,11 @@ tool can't convert to Git:
 - Commits record author and committer name, email, timestamp, and time zone
   offset, and a free-form description.
 - Data with no Git equivalent, such as change IDs, timelines, provenance, and
-  review attestations, lives in separate fields or objects. A converter can
-  drop it or carry it in commit trailers, such as `Butter-Change-Id:`.
+  review attestations, lives in separate fields or objects, which an export
+  drops.
+
+So a round trip gives back the same Git commits, where nothing was dropped:
+history without signatures, whose messages end in a single line break.
 
 ## Robustness
 
@@ -871,6 +915,9 @@ descendants, which nothing depends on, since sync uses bookmarks.
   they aren't scanned again; a cache of clean results anyone can write could
   hide a secret from the warnings. An edit to it can add a false warning,
   but `butter remove-file` scans the file again before a reviewer signs.
+- An import reads only local branches and tags. Remote-tracking branches,
+  stashes, notes, and Git's config and hooks stay behind, and a release
+  records no time zone, so an exported tag's time is in UTC.
 - `butter gc` refuses to run while a timeline journal has a damaged record,
   since what the unreadable records refer to can't be told.
 - `.butter/op_horizon`, where `butter gc` records the oldest operation it
@@ -1002,7 +1049,7 @@ descendants, which nothing depends on, since sync uses bookmarks.
    deleting reviewed timelines from the host while keeping the local copy,
    and `butter redact --remote` for events already pushed, and splitting pushes
    larger than a host accepts. Left: a first run against the toasty.sh
-   host. Converting to and from Git remains a separate tool.
+   host.
 
 ## Open questions
 
