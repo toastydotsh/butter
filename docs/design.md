@@ -741,6 +741,36 @@ Butter never stores history that Git can't hold:
 So a round trip gives back the same Git commits, where nothing was dropped:
 history without signatures, whose messages end in a single line break.
 
+### A file list for Git tools
+
+Some tools ask Git which files belong to a project instead of walking the
+directory. A Nix flake in a Git repository is built from the files Git's
+index lists, and outside one Nix copies the whole directory, `.butter`
+included. With `[git] index = true`, butter keeps a `.git` with no commits
+or objects whose index lists exactly the files it tracks, so these tools
+see butter's files and nothing else.
+
+- Each snapshot and checkout updates the index when the working copy's
+  tree changed, or when Git rewrote the index since. Every command and the
+  watcher's snapshots keep it current. `butter git index` updates it now
+  and fails if it can't, for scripts that run such a tool next.
+- Each entry has the file's Git blob ID, hashed from what butter stored,
+  and the metadata butter recorded, so Git and libgit2 don't reread files
+  that haven't changed. An entry whose metadata still matches keeps its ID,
+  so only changed files are hashed.
+- Butter writes the index under Git's `index.lock`, and only into a
+  `.git` it made, marked by `.git/butter-index`. A real Git repository is
+  never touched: with one there, each command warns instead. `butter
+  export git` and `butter import git` refuse butter's `.git`, and its
+  `pre-commit` hook refuses commits.
+- It's personal, since it writes into the working copy, so a shared
+  `.butter.toml` can't turn it on.
+
+Git sees every file as added. A symlink can also show as changed, since
+Git checks one it can't vouch for by reading its blob, which this `.git`
+doesn't have. Commands that need objects, such as `git diff --cached`,
+fail.
+
 ## Robustness
 
 - All writes are append-only or atomic: write to a temporary file, fsync, then

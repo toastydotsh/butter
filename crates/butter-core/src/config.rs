@@ -47,6 +47,18 @@ pub struct Config {
     pub watch: WatchConfig,
     pub large_files: LargeFilesConfig,
     pub revisions: RevisionsConfig,
+    pub git: GitConfig,
+}
+
+/// Working with Git tooling.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    /// Whether to keep a `.git` with no history whose index lists the
+    /// files butter tracks, for tools that ask Git which files belong to a
+    /// project, such as Nix flakes. It's personal, since it writes into the
+    /// working copy, so a shared `.butter.toml` can't turn it on.
+    pub index: bool,
 }
 
 /// Names for revisions.

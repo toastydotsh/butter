@@ -1,9 +1,9 @@
 //! `butter import git` and `butter export git`: converting history from and
-//! to Git.
+//! to Git. And `butter git index`, which lists butter's files for Git tools.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use butter_core::config::global_config_path;
 use butter_core::repo::DEFAULT_WORKSPACE;
 
@@ -54,6 +54,42 @@ enum ExportTo {
         /// in.
         path: Option<PathBuf>,
     },
+}
+
+/// Work with Git tools.
+#[derive(clap::Args)]
+pub struct GitArgs {
+    #[command(subcommand)]
+    command: GitCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum GitCommand {
+    /// List the files butter tracks in .git/index now.
+    ///
+    /// With `[git] index = true`, butter keeps a .git with no commits whose
+    /// index lists the files it tracks, for tools that ask Git which files
+    /// belong to a project, such as Nix flakes. Every command updates it;
+    /// this one fails if it can't, so a script can run it before such a
+    /// tool.
+    Index,
+}
+
+pub fn git(global: &ui::Global, args: GitArgs) -> Result<()> {
+    let GitCommand::Index = args.command;
+    let repo = ui::open_repo(global)?;
+    if !repo.config().git.index {
+        bail!(
+            "listing files in .git/index is off; turn it on with `index = true` under `[git]` \
+             in your butter.toml or the repository's .butter.override.toml"
+        );
+    }
+    // Opening the repository already tried, and warned why it failed.
+    if butter_core::git::index::sync(&repo).is_err() {
+        bail!(".git/index doesn't list the files butter tracks");
+    }
+    println!(".git/index lists the files butter tracks");
+    Ok(())
 }
 
 pub fn import(global: &ui::Global, args: ImportArgs) -> Result<()> {

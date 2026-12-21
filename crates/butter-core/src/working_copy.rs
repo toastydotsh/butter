@@ -31,6 +31,9 @@ pub struct Snapshot {
     /// Whether a filesystem watcher answered, so the snapshot could skip
     /// what it said didn't change.
     pub watched: bool,
+    /// Why `.git/index` couldn't list the files, with `[git] index` on.
+    /// The snapshot itself still succeeded.
+    pub git_index_error: Option<String>,
     /// Descendants of the working-copy commit that stayed on its earlier
     /// version, because rebasing them onto the new one conflicted, and the
     /// paths that did.
@@ -119,8 +122,12 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
     // Saved after the state, so a crash between leaves an older token,
     // whose answer lists more than needed, never less.
     save_watch_token(repo.workspace_dir(), token.as_ref(), full_scan);
+    let git_index_error = crate::git::index::sync(repo)
+        .err()
+        .map(|err| err.to_string());
     Ok(Snapshot {
         watched,
+        git_index_error,
         ..snapshot
     })
 }
@@ -183,6 +190,7 @@ fn snapshot_watched(
         skipped: changes.skipped,
         timeline_error: record_events(repo, &recorded.events),
         watched: false,
+        git_index_error: None,
         left_behind: recorded.left_behind,
     })
 }
@@ -399,6 +407,7 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
             skipped: scan.skipped,
             timeline_error: record_events(repo, &events),
             watched: false,
+            git_index_error: None,
             left_behind: Vec::new(),
         });
     }
@@ -429,6 +438,7 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
         skipped: scan.skipped,
         timeline_error: record_events(repo, &events),
         watched: false,
+        git_index_error: None,
         left_behind: recorded.left_behind,
     })
 }
@@ -602,7 +612,11 @@ pub fn update_files(repo: &Repo) -> Result<()> {
         commit_id,
     };
     journal.save(repo.workspace_dir())?;
-    finish_checkout(repo, &journal, Expect::Tracked)
+    finish_checkout(repo, &journal, Expect::Tracked)?;
+    // The checkout is done either way; the next snapshot tries again and
+    // says why it couldn't.
+    let _ = crate::git::index::sync(repo);
+    Ok(())
 }
 
 /// Writes `tree`'s files into a workspace that has none, and returns what

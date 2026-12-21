@@ -5,9 +5,13 @@
 //! Both directions are lossy. Git has no change IDs, timelines, reviews,
 //! or trust grants, so an export drops them, and an import makes new change
 //! IDs from Git's commit IDs.
+//!
+//! [`index`] is apart from conversion: it keeps a `.git` with no history
+//! that lists the files butter tracks.
 
 mod export;
 mod import;
+pub mod index;
 #[cfg(test)]
 mod tests;
 

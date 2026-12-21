@@ -40,6 +40,7 @@ pub struct Imported {
 /// the working copy's change at the next snapshot.
 pub fn import(dir: &Path, global_config: Option<&Path>, progress: Progress) -> Result<Imported> {
     let root = toplevel(dir)?;
+    super::index::check_not_ours(&root, "import from Git")?;
     let repo_dir = root.join(REPO_DIR);
     if repo_dir.join(IMPORTING_FILE).exists() {
         return Err(Error::IncompleteImport(root));

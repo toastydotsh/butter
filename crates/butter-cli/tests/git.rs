@@ -179,3 +179,91 @@ fn export_git_ignores_a_git_dir_it_inherits() {
     assert_eq!(git(&other, &["rev-parse", "main"]), before);
     assert_eq!(git(&repo, &["log", "--format=%s", "main"]), "Write notes");
 }
+
+/// A repository with `[git] index` on, in its personal override.
+fn indexed_repo() -> TestRepo {
+    let repo = TestRepo::new();
+    repo.write(".butter.override.toml", "[git]\nindex = true\n");
+    repo
+}
+
+#[test]
+fn git_index_lists_tracked_files_with_their_git_ids() {
+    let repo = indexed_repo();
+    repo.write(".gitignore", "*.log\n");
+    repo.write("a.txt", "one\n");
+    repo.write("src/b.txt", "two\n");
+    repo.write("build.log", "ignored\n");
+    let output = repo.butter(&["git", "index"]);
+    assert!(output.contains(".git/index lists the files"), "{output}");
+
+    assert_eq!(git(&repo, &["ls-files"]), ".gitignore\na.txt\nsrc/b.txt");
+    let staged = git(&repo, &["ls-files", "--stage", "a.txt"]);
+    let id = git(&repo, &["hash-object", "a.txt"]);
+    assert!(staged.starts_with(&format!("100644 {id} ")), "{staged}");
+    // Git takes every file as added and unchanged, and sees none of
+    // butter's own files.
+    assert_eq!(
+        git(&repo, &["status", "--porcelain"]),
+        "A  .gitignore\nA  a.txt\nA  src/b.txt"
+    );
+}
+
+#[test]
+fn git_index_follows_every_command_and_checkout() {
+    let repo = indexed_repo();
+    repo.write("a.txt", "one\n");
+    repo.butter(&["describe", "-m", "Add a"]);
+    repo.butter(&["new"]);
+    repo.write("b.txt", "two\n");
+    repo.butter(&["status"]);
+    assert_eq!(git(&repo, &["ls-files"]), "a.txt\nb.txt");
+
+    repo.butter(&["edit", "@-"]);
+    assert_eq!(git(&repo, &["ls-files"]), "a.txt");
+
+    std::fs::remove_file(repo.root.join("a.txt")).unwrap();
+    repo.butter(&["status"]);
+    assert_eq!(git(&repo, &["ls-files"]), "");
+}
+
+#[test]
+fn git_index_needs_a_personal_setting() {
+    let repo = TestRepo::new();
+    repo.write(".butter.toml", "[git]\nindex = true\n");
+    repo.butter(&["status"]);
+    assert!(!repo.exists(".git"));
+    let error = repo.butter_fails(&["git", "index"]);
+    assert!(error.contains("is off"), "{error}");
+}
+
+#[test]
+fn git_index_leaves_a_real_git_repository_alone() {
+    let repo = git_repo();
+    repo.butter(&["import", "git"]);
+    repo.write(".butter.override.toml", "[git]\nindex = true\n");
+    let before = git(&repo, &["ls-files"]);
+    let error = repo.butter_fails(&["git", "index"]);
+    assert!(error.contains("butter didn't make"), "{error}");
+    assert_eq!(git(&repo, &["ls-files"]), before);
+}
+
+#[test]
+fn git_index_refuses_commits_and_exports() {
+    let repo = indexed_repo();
+    repo.write("a.txt", "one\n");
+    repo.butter(&["describe", "-m", "Add a"]);
+    repo.butter(&["bookmark", "set", "main"]);
+    let error = repo.butter_fails(&["export", "git"]);
+    assert!(error.contains("only lists butter's files"), "{error}");
+
+    let commit = std::process::Command::new("git")
+        .current_dir(&repo.root)
+        .args(["commit", "-q", "-m", "x"])
+        .env("HOME", &repo.home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(!commit.status.success());
+    assert_eq!(git(&repo, &["rev-list", "--all"]), "");
+}

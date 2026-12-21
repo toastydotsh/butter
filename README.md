@@ -57,6 +57,7 @@ shells to add integration and completions to.
 | `butter init [PATH]` | Create a repository |
 | `butter import git [PATH]` | Create a repository from a Git repository, beside its `.git` |
 | `butter export git [PATH]` | Write bookmarks and releases to Git as branches and tags |
+| `butter git index` | With `[git] index = true`, list butter's files in `.git/index` for tools such as Nix |
 | `butter status` | Show the working copy's changes and its parent |
 | `butter diff [-r REV] [--summary]` | Show the changes a commit made |
 | `butter describe [REV] [-m MESSAGE \| --stdin]` | Set a commit's description; without `-m` or `--stdin`, in `$BUTTER_EDITOR`, `$VISUAL`, or `$EDITOR` |

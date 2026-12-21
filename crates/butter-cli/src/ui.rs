@@ -73,6 +73,9 @@ pub fn open_repo(global: &Global) -> Result<Repo> {
     if let Some(error) = result.timeline_error {
         eprintln!("warning: couldn't update the timeline: {error}");
     }
+    if let Some(error) = result.git_index_error {
+        eprintln!("warning: {}", printable(&error));
+    }
     for skipped in result.skipped {
         eprintln!(
             "warning: not tracking {}: {}",

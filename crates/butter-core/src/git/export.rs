@@ -44,6 +44,7 @@ pub struct Exported {
 /// out. If the branch Git has checked out moves, Git's index is reset to
 /// it; the files on disk are left as they are.
 pub fn export(repo: &Repo, dir: &Path, progress: Progress) -> Result<Exported> {
+    super::index::check_not_ours(dir, "export to Git")?;
     let mut warnings = Vec::new();
     let mut branches = Vec::new();
     for (name, commit) in &repo.view().bookmarks {
