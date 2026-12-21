@@ -23,11 +23,11 @@ pub const OVERRIDE_CONFIG_FILE: &str = ".butter.override.toml";
 pub const PROJECT_RULE_PREFIX: &str = "project:";
 
 /// Tables a shared project config may set: secret rules, which only add,
-/// and which files are large files, which is the project's to decide.
-/// Everything else, such as `[user]` and trust settings, is personal, so a
-/// project can't change who you are or what you trust. New tables are
-/// personal until they're added here.
-const SHARED_TABLES: [&str; 2] = ["secrets", "large_files"];
+/// which files are large files, and which bookmark is the trunk, which are
+/// the project's to decide. Everything else, such as `[user]` and trust
+/// settings, is personal, so a project can't change who you are or what you
+/// trust. New tables are personal until they're added here.
+const SHARED_TABLES: [&str; 3] = ["secrets", "large_files", "revisions"];
 
 /// Tables only the global config can set. Experimental features are opt-in
 /// per person, not per directory or project.
@@ -46,6 +46,17 @@ pub struct Config {
     pub sync: SyncConfig,
     pub watch: WatchConfig,
     pub large_files: LargeFilesConfig,
+    pub revisions: RevisionsConfig,
+}
+
+/// Names for revisions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RevisionsConfig {
+    /// The revision `trunk` names, such as `main@origin`. Without one, it's
+    /// the first of `main`, `master`, and `trunk` on `origin`, `upstream`,
+    /// or another remote.
+    pub trunk: Option<String>,
 }
 
 /// Which files are kept as large files: outside the object store, sent to

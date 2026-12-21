@@ -112,6 +112,17 @@ Butter uses bookmarks, as jj does: named pointers to commits that people and
 agents create when they want to share or track a line of work. A workspace
 doesn't need a bookmark, because butter already tracks each workspace's head.
 
+The trunk, as in jj, is the remote bookmark the project's work lands on:
+`trunk` under `[revisions]`, which a shared `.butter.toml` may set, or else
+the first of `main`, `master`, and `trunk` on `origin`, `upstream`, and the
+other remotes by name. `trunk` names it as a revision. By default `butter log`
+shows what the trunk isn't built on, the trunk itself, the commits the rest
+branch off it, and every working copy, drawn as a graph; `--all` shows
+everything. Published commits, which a remote's bookmark is on or built on,
+are drawn as `◆`, as the commits rewrites refuse without
+`--ignore-immutable`. `butter log --json` gives each commit's full fields
+and the graph's prefixes, for tools that draw the log themselves.
+
 ### Releases
 
 A release names a commit for good, like an annotated Git tag: `butter

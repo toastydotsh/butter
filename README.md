@@ -66,7 +66,7 @@ shells to add integration and completions to.
 | `butter absorb [-r REV] [PATHS]` | Move each hunk into the commit below that wrote the lines it replaces |
 | `butter rebase [-r REV \| -s REV \| -b REV] -d REV` | Move a commit, a commit and its descendants, or a branch onto another commit |
 | `butter abandon [REV...]` | Drop commits; what's built on them goes onto their parents |
-| `butter log [-n N \| --all]` | Show the commit history: the latest 16 commits, or all of them with `--all` |
+| `butter log [-n N \| --all] [--json]` | Show the commit graph: the latest 16 commits off the trunk, or every commit with `--all` |
 | `butter op log [-n N]` | Show the operation log |
 | `butter undo` | Undo the latest operation in this workspace; repeat to go further back |
 | `butter redo` | Redo the latest undo in this workspace |
@@ -176,6 +176,18 @@ no.
 
 Bookmarks name commits: `butter bookmark set main` points `main` at the
 working copy, and `main` works anywhere a revision does.
+
+The trunk is where the project's work lands: the first of `main`, `master`,
+and `trunk` on `origin`, `upstream`, or another remote, and `trunk` names it
+as a revision. `butter log` leaves out the trunk's history, showing the trunk
+and the commits your work branches off it, and draws published commits, the
+ones a remote's bookmark is on or built on, as `◆`. To choose another trunk,
+set it in `.butter.toml`:
+
+```toml
+[revisions]
+trunk = "main@github"
+```
 
 butter syncs with hosts that implement [docs/protocol.md](docs/protocol.md):
 

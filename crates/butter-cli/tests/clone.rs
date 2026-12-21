@@ -17,7 +17,7 @@ fn new_on_another_commit_checks_out_its_files_and_keeps_the_work_left() {
     assert!(!repo.exists("b.txt"));
     // B still has its change, so it stays visible.
     let log = repo.butter(&["log"]);
-    assert!(log.contains("│  B"), "{log}");
+    assert!(log.lines().any(|line| line.ends_with("  B")), "{log}");
     // And going back is an undo away.
     repo.butter(&["undo"]);
     assert_eq!(repo.read("b.txt"), "two\n");
@@ -32,7 +32,7 @@ fn new_on_another_commit_from_an_empty_working_copy_keeps_what_it_was_on() {
     repo.butter(&["new", "-r", "root", "-m", "elsewhere"]);
     assert!(!repo.exists("a.txt"));
     let log = repo.butter(&["log"]);
-    assert!(log.contains("│  A"), "{log}");
+    assert!(log.lines().any(|line| line.ends_with("  A")), "{log}");
     assert!(log.contains("elsewhere"), "{log}");
 }
 

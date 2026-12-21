@@ -4,6 +4,7 @@
 //!
 //! - `@`, the working-copy commit.
 //! - `root`, the virtual root commit.
+//! - `trunk`, the remote bookmark the project's work lands on: see [`trunk`].
 //! - A prefix of a change ID, written with the letters `k` to `z`.
 //! - A prefix of a commit ID, written in hex.
 //!
@@ -80,6 +81,40 @@ pub fn visible_commits(repo: &Repo) -> Result<Vec<(ObjectId, Commit)>> {
     Ok(sorted)
 }
 
+/// The bookmarks a trunk is looked for under, in order, when the config
+/// doesn't name one.
+const TRUNK_BOOKMARKS: [&str; 3] = ["main", "master", "trunk"];
+
+/// The trunk: the revision `trunk` under `[revisions]` names, or the first of
+/// `main`, `master`, and `trunk` on `origin`, then `upstream`, then the other
+/// remotes by name. Returns its name, such as `main@origin`, and its commit,
+/// or `None` when no remote has one.
+pub fn trunk(repo: &Repo) -> Result<Option<(String, ObjectId)>> {
+    if let Some(name) = &repo.config().revisions.trunk {
+        if name == "trunk" {
+            return Err(Error::InvalidRevision(
+                "`trunk` under `[revisions]` can't name itself".to_owned(),
+            ));
+        }
+        return Ok(Some((name.clone(), resolve(repo, name)?)));
+    }
+    let remotes = &repo.view().remote_bookmarks;
+    let mut names: Vec<&String> = remotes.keys().collect();
+    names.sort_by_key(|name| match name.as_str() {
+        "origin" => 0,
+        "upstream" => 1,
+        _ => 2,
+    });
+    for remote in names {
+        for bookmark in TRUNK_BOOKMARKS {
+            if let Some(id) = remotes[remote].get(bookmark) {
+                return Ok(Some((format!("{bookmark}@{remote}"), *id)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Resolves a revision to a commit ID.
 pub fn resolve(repo: &Repo, revision: &str) -> Result<ObjectId> {
     let base = revision.trim_end_matches('-');
@@ -116,6 +151,16 @@ fn resolve_base(repo: &Repo, base: &str, revision: &str) -> Result<ObjectId> {
     let view = repo.view();
     if let Some(target) = view.bookmarks.get(base) {
         return Ok(*target);
+    }
+    if base == "trunk" {
+        return match trunk(repo)? {
+            Some((_, id)) => Ok(id),
+            None => Err(Error::InvalidRevision(
+                "there's no trunk: no remote has a main, master, or trunk bookmark; \
+                 set one with `trunk` under `[revisions]`"
+                    .to_owned(),
+            )),
+        };
     }
     if let Some((name, remote)) = base.rsplit_once('@')
         && let Some(target) = view
