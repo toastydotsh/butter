@@ -23,11 +23,16 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let path = path.canonicalize()?;
     let repo = Repo::init(&path, global_config_path().as_deref())?;
     println!("Created a butter repository in {}", repo.root().display());
+    hint_identity(&repo);
+    Ok(())
+}
+
+/// Says how to set a name and email, if they aren't set.
+pub fn hint_identity(repo: &Repo) {
     if repo.config().user.name.is_none() || repo.config().user.email.is_none() {
         eprintln!(
             "hint: set your name and email in ~/.config/butter/butter.toml:\n\n\
              [user]\nname = \"Your Name\"\nemail = \"you@example.com\""
         );
     }
-    Ok(())
 }

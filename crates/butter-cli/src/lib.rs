@@ -4,6 +4,7 @@
 mod agent;
 mod commands;
 mod http;
+mod progress;
 mod ssh;
 mod ui;
 
@@ -36,9 +37,11 @@ enum Command {
     Diff(commands::diff::Args),
     #[command(visible_alias = "e")]
     Edit(commands::rewrite::EditArgs),
+    Export(commands::git::ExportArgs),
     Fetch(commands::sync::FetchArgs),
     Gc(commands::gc::Args),
     Hook(commands::hook::Args),
+    Import(commands::git::ImportArgs),
     Init(commands::init::Args),
     Large(commands::large::Args),
     Log(commands::log::Args),
@@ -94,9 +97,11 @@ pub fn run() -> ExitCode {
         Command::Describe(args) => commands::describe::run(&cli.global, args),
         Command::Diff(args) => commands::diff::run(&cli.global, args),
         Command::Edit(args) => commands::rewrite::edit(&cli.global, args),
+        Command::Export(args) => commands::git::export(&cli.global, args),
         Command::Fetch(args) => commands::sync::fetch(&cli.global, args),
         Command::Gc(args) => commands::gc::run(&cli.global, args),
         Command::Hook(args) => commands::hook::run(&cli.global, args),
+        Command::Import(args) => commands::git::import(&cli.global, args),
         Command::Init(args) => commands::init::run(&cli.global, args),
         Command::Large(args) => commands::large::run(&cli.global, args),
         Command::Log(args) => commands::log::run(&cli.global, args),

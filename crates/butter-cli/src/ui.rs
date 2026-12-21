@@ -102,6 +102,23 @@ pub fn open_repo_to_read(global: &Global) -> Result<Repo> {
     Ok(repo)
 }
 
+/// Asks a yes-or-no question on the terminal. Anything but yes is no, and
+/// without a terminal to ask on, the answer is no.
+pub fn confirm(question: &str) -> Result<bool> {
+    use std::io::{IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("reading the answer")?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
+}
+
 pub fn short_change_id(commit: &Commit) -> String {
     short_change(&commit.change_id)
 }

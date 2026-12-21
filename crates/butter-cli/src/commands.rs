@@ -3,6 +3,7 @@ pub mod bookmark;
 pub mod describe;
 pub mod diff;
 pub mod gc;
+pub mod git;
 pub mod hook;
 pub mod init;
 pub mod large;
