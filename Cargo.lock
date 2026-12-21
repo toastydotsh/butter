@@ -334,7 +334,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "butter-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "butter-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "butter-scan",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "butter-scan"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "butter-signer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.4.4",
  "rustix",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "butter-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
