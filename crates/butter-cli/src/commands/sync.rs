@@ -62,6 +62,11 @@ pub struct PushArgs {
     #[arg(long = "release")]
     releases: Vec<String>,
 
+    /// Replace the bookmarks on the remote even if that drops commits from
+    /// them, including ones you haven't fetched. The host may still refuse.
+    #[arg(short, long, requires = "bookmarks")]
+    force: bool,
+
     /// The remote to push to.
     #[arg(long, default_value = "origin")]
     remote: String,
@@ -448,7 +453,11 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
 
 fn push_bookmarks(repo: &mut Repo, client: &Client, args: &PushArgs) -> Result<()> {
     // The client signs in again by itself if the session expires.
-    let attempt = push::push(repo, &args.remote, client, &args.bookmarks);
+    let attempt = if args.force {
+        push::force_push(repo, &args.remote, client, &args.bookmarks)
+    } else {
+        push::push(repo, &args.remote, client, &args.bookmarks)
+    };
     if attempt.is_err() {
         let left = push::leftover_uploads(repo, &args.remote, &client.base.url).unwrap_or_default();
         if !left.is_empty() {
@@ -462,6 +471,12 @@ fn push_bookmarks(repo: &mut Repo, client: &Client, args: &PushArgs) -> Result<(
         }
     }
     let pushed = match attempt {
+        Err(butter_core::Error::Host { code, .. }) if code == "stale_bookmark" && args.force => {
+            bail!(
+                "a bookmark on {} moved during this push; push again",
+                args.remote
+            )
+        }
         Err(butter_core::Error::Host { code, .. }) if code == "stale_bookmark" => bail!(
             "a bookmark on {} moved since you last fetched; run `butter fetch {}`, then push again",
             args.remote,
@@ -474,6 +489,14 @@ fn push_bookmarks(repo: &mut Repo, client: &Client, args: &PushArgs) -> Result<(
             Some(new) => println!("{}: {}", ui::printable(name), ui::commit_line(repo, new)?),
             None => println!("{}: deleted", ui::printable(name)),
         }
+    }
+    for (name, old) in &pushed.overwritten {
+        println!(
+            "{}: replaced {} on {}",
+            ui::printable(name),
+            ui::short_commit_id(old),
+            ui::printable(&args.remote)
+        );
     }
     println!(
         "Sent {} objects, {} reviews, and {} timeline segments.",

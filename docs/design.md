@@ -675,7 +675,10 @@ The toasty.sh host is written in Go from the spec, and the test vectors in
   atomic compare-and-swap. Views and the operation log never leave the
   machine. A commit with no changes or no description is refused before
   anything is sent, unless the remote already has it. A merge needs only a
-  description.
+  description. So is moving a bookmark to a commit that doesn't descend
+  from where the remote has it, unless `--force` is given. A forced push
+  asks the host where its bookmarks are first, so it also replaces commits
+  that were never fetched. The host's policy still applies.
 - **Published:** everything a host sends or accepts is decided by what's
   reachable from its bookmarks, never by what it happens to store, so a
   push can't read objects it wasn't given.

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::client::{Client, Limits};
-use super::fetch::remote_bookmarks;
+use super::fetch::{is_ancestor, remote_bookmarks};
 use crate::error::{Error, Result, io_error};
 use crate::repo::Repo;
 use crate::{redaction, review, timeline};
@@ -40,6 +40,9 @@ pub struct Pushed {
     /// Each bookmark sent: its name, where the remote had it, and where it
     /// points now.
     pub updates: Vec<Update>,
+    /// Bookmarks a forced push moved to a commit that doesn't descend from
+    /// where the remote had them, with the commit each was on.
+    pub overwritten: Vec<(String, ObjectId)>,
     pub objects: usize,
     pub reviews: usize,
     pub segments: usize,
@@ -332,7 +335,8 @@ pub fn forget_remote(repo: &Repo, remote: &str) -> Result<Vec<String>> {
 
 /// Pushes the bookmarks named `names` to `remote`. A name with no local
 /// bookmark deletes the remote's. Commits without changes or a description
-/// are refused before anything is sent.
+/// are refused before anything is sent, and so is moving a bookmark to a
+/// commit that doesn't descend from where the remote has it.
 ///
 /// A push too large for the host goes in parts. Earlier parts are held by
 /// temporary upload bookmarks, so the real bookmarks move once, to the
@@ -341,7 +345,18 @@ pub fn forget_remote(repo: &Repo, remote: &str) -> Result<Vec<String>> {
 pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) -> Result<Pushed> {
     // The workspace's lock is taken back only to record, while the remote's
     // is held, so it must not be held when taking the remote's.
-    repo.while_unlocked(|repo| push_unlocked(repo, remote, client, names))
+    repo.while_unlocked(|repo| push_unlocked(repo, remote, client, names, false))
+}
+
+/// As [`push`], but moves the bookmarks wherever the host has them now,
+/// even if that drops commits from them, including ones never fetched.
+pub fn force_push(
+    repo: &mut Repo,
+    remote: &str,
+    client: &Client,
+    names: &[String],
+) -> Result<Pushed> {
+    repo.while_unlocked(|repo| push_unlocked(repo, remote, client, names, true))
 }
 
 /// Runs `send` and, if the host says it lacks some of `large`, the large
@@ -389,6 +404,7 @@ fn push_unlocked(
     remote: &str,
     client: &Client,
     names: &[String],
+    force: bool,
 ) -> Result<Pushed> {
     if names.len() > MAX_UPDATES {
         return Err(Error::Sync(format!(
@@ -403,7 +419,13 @@ fn push_unlocked(
     let lock = lock_state(repo, remote)?;
     super::remote::check_unchanged(repo, remote, &client.base.url)?;
     repo.reload()?;
-    let remote_marks = remote_bookmarks(repo, remote);
+    let remote_marks = if force {
+        let mut on_host = client.bookmarks()?;
+        on_host.retain(|name, _| !name.starts_with(UPLOAD_PREFIX));
+        on_host
+    } else {
+        remote_bookmarks(repo, remote)
+    };
     let mut updates: Vec<Update> = Vec::new();
     for name in names {
         let new = repo.view().bookmarks.get(name).copied();
@@ -435,6 +457,13 @@ fn push_unlocked(
     } else {
         where_history_meets(repo, &new_targets, &remote_marks)?
     };
+    let overwritten = overwritten_by(repo, &updates, met.as_ref())?;
+    if !force && let Some((name, _)) = overwritten.first() {
+        return Err(Error::WouldOverwrite {
+            name: name.clone(),
+            remote: remote.to_owned(),
+        });
+    }
     let mut known_commits = match &met {
         Some(met) => met.clone(),
         None => ancestors(repo, remote_marks.values())?,
@@ -506,7 +535,7 @@ fn push_unlocked(
     let finding = crate::trace::span("push: find reviews and timelines");
     let extras = plan_extras(repo, &state, &with_extras)?;
     drop(finding);
-    let reserve = header(&updates).to_string().len() as u64 + 4;
+    let reserve = header(&updates, &overwritten).to_string().len() as u64 + 4;
     // Asked for only now: the answer may be on its way from another
     // thread, which had the time it took to find what to send.
     let limits = client.info()?.limits;
@@ -521,6 +550,7 @@ fn push_unlocked(
     }
 
     let mut pushed = Pushed {
+        overwritten: overwritten.clone(),
         redacted_after_upload: extras.redacted_after_upload.clone(),
         leftovers: extras.leftovers.clone(),
         ..Pushed::default()
@@ -558,7 +588,7 @@ fn push_unlocked(
                     remote,
                     client,
                     &limits,
-                    &part_updates,
+                    (&part_updates, &[]),
                     &parts_of(group),
                     &[],
                 )
@@ -574,7 +604,7 @@ fn push_unlocked(
                 remote,
                 client,
                 &limits,
-                &updates,
+                (&updates, &overwritten),
                 &parts_of(&plan.last),
                 &extras_of(&plan.with_last),
             )
@@ -640,7 +670,7 @@ fn push_unlocked(
                 remote,
                 client,
                 &limits,
-                &unmoved,
+                (&unmoved, &[]),
                 &[],
                 &extras_of(group),
             )
@@ -702,15 +732,21 @@ fn delete_reviewed_timelines(
     update_state(repo, remote, url, |state| state.deleted.extend(deleted))
 }
 
-/// A push header for `updates`.
-fn header(updates: &[Update]) -> serde_json::Value {
-    json!({
-        "bookmarks": updates.iter().map(|(name, old, new)| json!({
+/// A push header for `updates`, asking the host to force the ones in
+/// `overwritten`.
+fn header(updates: &[Update], overwritten: &[(String, ObjectId)]) -> serde_json::Value {
+    let update = |(name, old, new): &Update| {
+        let mut update = json!({
             "name": name,
             "old": old.map(|id| id.to_hex()),
             "new": new.map(|id| id.to_hex()),
-        })).collect::<Vec<_>>()
-    })
+        });
+        if overwritten.iter().any(|(forced, _)| forced == name) {
+            update["force"] = json!(true);
+        }
+        update
+    };
+    json!({"bookmarks": updates.iter().map(update).collect::<Vec<_>>()})
 }
 
 /// The upload bookmarks interrupted pushes left on `remote`, as recorded.
@@ -798,7 +834,7 @@ fn delete_uploads(
                 .map_err(|err| Error::Sync(format!("writing the push pack: {err}")))?;
             Ok(Box::new(io::Cursor::new(pack)))
         };
-        if client.push(&header(&deletes), &empty, 0).is_ok() {
+        if client.push(&header(&deletes, &[]), &empty, 0).is_ok() {
             let _ = update_state(repo, remote, url, |state| {
                 for (name, _) in chunk {
                     state.uploads.remove(name);
@@ -808,8 +844,8 @@ fn delete_uploads(
     }
 }
 
-/// Writes and sends one push: `updates`, with the objects of `parts` and
-/// the reviews and segments in `extras`. Segments are recorded as possibly
+/// Writes and sends one push: `updates`, some of them `overwritten`, with
+/// the objects of `parts` and the reviews and segments in `extras`. Segments are recorded as possibly
 /// sent before, and as uploaded once the host shows every update where it
 /// was sent. Returns the counts of objects, reviews, and segments sent, and
 /// the host's bookmarks.
@@ -818,11 +854,12 @@ fn send_pack(
     remote: &str,
     client: &Client,
     limits: &Limits,
-    updates: &[Update],
+    (updates, overwritten): (&[Update], &[(String, ObjectId)]),
     parts: &[&Part],
     extras: &[&Extra],
 ) -> Result<(usize, usize, usize, BTreeMap<String, ObjectId>)> {
     let url = &client.base.url;
+    let header = header(updates, overwritten);
     let path = repo.repo_dir().join(format!("push-{}.pack", random_name()));
     let result = (|| {
         let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
@@ -848,7 +885,7 @@ fn send_pack(
         let size = fs::metadata(&path)
             .map_err(io_error("reading the push pack"))?
             .len()
-            + header(updates).to_string().len() as u64
+            + header.to_string().len() as u64
             + 4;
         if size > limits.max_push_bytes {
             return Err(Error::Sync(format!(
@@ -883,7 +920,7 @@ fn send_pack(
         let pack_bytes = fs::metadata(&path)
             .map_err(io_error("reading the push pack"))?
             .len();
-        let answered = client.push(&header(updates), &open, pack_bytes)?;
+        let answered = client.push(&header, &open, pack_bytes)?;
         drop(sending);
         for (name, _, new) in updates {
             if answered.get(name) != new.as_ref() {
@@ -1473,6 +1510,28 @@ fn commits_to_send(
         }
     }
     Ok(order)
+}
+
+/// The bookmarks `updates` moves to a commit that doesn't descend from
+/// where the remote has them, with the commit each is on there. `met` is
+/// what [`where_history_meets`] found, which saves reading the history.
+fn overwritten_by(
+    repo: &Repo,
+    updates: &[Update],
+    met: Option<&HashSet<ObjectId>>,
+) -> Result<Vec<(String, ObjectId)>> {
+    let mut overwritten = Vec::new();
+    for (name, old, new) in updates {
+        let (Some(old), Some(new)) = (old, new) else {
+            continue;
+        };
+        // With several targets, what's met may be behind another one.
+        let descends = updates.len() == 1 && met.is_some_and(|met| met.contains(old));
+        if !descends && !is_ancestor(repo, old, new)? {
+            overwritten.push((name.clone(), *old));
+        }
+    }
+    Ok(overwritten)
 }
 
 /// The most commits [`check_complete`] lists.

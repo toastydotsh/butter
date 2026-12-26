@@ -197,6 +197,7 @@ butter clone https://toasty.sh/essam/project   # a new copy, on the host's defau
 butter remote add origin https://toasty.sh/essam/project
 butter fetch            # records the host's bookmarks as main@origin
 butter push -b main     # sends main, its reviews, and redacted timelines
+butter push --force -b main  # replaces main there, dropping commits yours lacks
 butter push --release v1.0   # sends a release, once its commit is on the host
 ```
 

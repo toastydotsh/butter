@@ -81,6 +81,11 @@ pub enum Error {
          `butter abandon <commit>`"
     )]
     IncompleteCommits(String),
+    #[error(
+        "{name} on {remote} has commits that aren't in yours, so nothing was pushed; rebase \
+         onto {name}@{remote}, or replace what's there with `butter push --force`"
+    )]
+    WouldOverwrite { name: String, remote: String },
     #[error("{0}")]
     Watch(String),
     #[error("{0}")]

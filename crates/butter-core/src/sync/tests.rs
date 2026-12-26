@@ -1739,10 +1739,11 @@ fn a_reviewed_timeline_is_deleted_from_the_host_and_kept_here() {
     assert_eq!(repo.read_commit(&edited).unwrap().change_id, change);
     bookmark::set(&mut repo, "main", edited).unwrap();
     let script = Script::default()
+        .json(200, bookmarks_json(&main))
         .json(200, info_deleting())
         .json(ECHO_PUSH, json!(null));
     let client = signed_in(&script, "mohammad");
-    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    let pushed = push::force_push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
     assert_eq!((pushed.segments, pushed.deleted_timelines), (1, 0));
     review(&repo, &edited);
     let script = Script::default()
@@ -2797,4 +2798,96 @@ fn work_on_an_empty_commit_the_remote_already_has_can_be_pushed() {
     let ours = commit_files(&mut repo);
     bookmark::set(&mut repo, "main", ours).unwrap();
     push_main(&mut repo);
+}
+
+/// A repository whose `main` was pushed and then moved to a commit beside
+/// it. Returns the pushed commit and the new one.
+fn repo_with_diverged_main(dir: &std::path::Path) -> (Repo, ObjectId, ObjectId) {
+    let (mut repo, base) = repo_with_main(dir, "a.txt", "a");
+    crate::rewrite::new_commit(&mut repo, String::new()).unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    let theirs = commit_files(&mut repo);
+    bookmark::set(&mut repo, "main", theirs).unwrap();
+    push_main(&mut repo);
+
+    crate::rewrite::new_on(&mut repo, base, String::new()).unwrap();
+    std::fs::write(dir.join("c.txt"), "c").unwrap();
+    let ours = commit_files(&mut repo);
+    bookmark::set(&mut repo, "main", ours).unwrap();
+    (repo, theirs, ours)
+}
+
+#[test]
+fn only_a_forced_push_drops_commits_from_a_bookmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, theirs, ours) = repo_with_diverged_main(dir.path());
+    let names = ["main".to_owned()];
+
+    // Beside the remote's commit, and behind it. Another bookmark that does
+    // descend from it changes nothing.
+    let behind = repo.read_commit(&ours).unwrap().parents[0];
+    bookmark::set(&mut repo, "other", theirs).unwrap();
+    for target in [ours, behind] {
+        bookmark::set(&mut repo, "main", target).unwrap();
+        for names in [&names[..], &["main".to_owned(), "other".to_owned()]] {
+            let script = Script::default();
+            let client = Client::new(&script, base());
+            let error = push::push(&mut repo, "origin", &client, names).unwrap_err();
+            assert!(
+                matches!(error, crate::Error::WouldOverwrite { .. }),
+                "{error}"
+            );
+            assert!(script.requests.borrow().is_empty());
+        }
+    }
+
+    for target in [ours, behind] {
+        bookmark::set(&mut repo, "main", target).unwrap();
+        let script = Script::default()
+            .json(200, bookmarks_json(&theirs))
+            .json(200, info())
+            .echo_push();
+        let client = Client::new(&script, base());
+        let pushed = push::force_push(&mut repo, "origin", &client, &names).unwrap();
+        assert_eq!(pushed.overwritten, [("main".to_owned(), theirs)]);
+        assert_eq!(resolve(&repo, "main@origin").unwrap(), target);
+    }
+}
+
+#[test]
+fn a_forced_push_replaces_commits_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _, ours) = repo_with_diverged_main(dir.path());
+    let unseen = ObjectId::from_bytes([9; 32]);
+    let script = Script::default()
+        .json(200, bookmarks_json(&unseen))
+        .json(200, info())
+        .echo_push();
+    let client = Client::new(&script, base());
+    let pushed = push::force_push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.overwritten, [("main".to_owned(), unseen)]);
+    let requests = script.requests.borrow();
+    let sent = &requests.last().unwrap().body;
+    assert_eq!(
+        updates_of(sent),
+        [json!({"name": "main", "old": unseen.to_hex(), "new": ours.to_hex(), "force": true})]
+    );
+    // The host may have dropped what it had before, so all of it goes.
+    let parent = repo.read_commit(&ours).unwrap().parents[0];
+    assert!(object_ids(sent).contains(&parent));
+}
+
+#[test]
+fn a_forced_push_still_refuses_commits_without_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, first) = repo_with_main(dir.path(), "a.txt", "a");
+    let empty = crate::rewrite::new_commit(&mut repo, String::new()).unwrap();
+    bookmark::set(&mut repo, "main", empty).unwrap();
+    let script = Script::default().json(200, bookmarks_json(&first));
+    let client = Client::new(&script, base());
+    let error = push::force_push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(
+        matches!(error, crate::Error::IncompleteCommits(_)),
+        "{error}"
+    );
 }

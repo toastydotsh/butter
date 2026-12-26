@@ -674,6 +674,11 @@ deletes a bookmark. The header:
 - `old` and `new` are both required. `old` is what the client believes the
   bookmark points to, or `null` if it doesn't exist. `new` is the target, or
   `null` to delete it. They can't both be `null`.
+- `force` is optional, a boolean, and `false` if absent. `true` says the
+  person asked to replace the bookmark's history: `new` doesn't descend from
+  `old`, and commits only `old` reaches are meant to be dropped. A client
+  MUST NOT set it unless the person asked for that push to be forced, and
+  leaves it out of updates that are fast-forwards, creations, or deletions.
 
 The pack holds the objects reachable from each `new` that the host doesn't
 have published, reviews for those commits' changes, and timeline segments.
@@ -692,8 +697,10 @@ The host MUST, in order:
    those commits' trees is published or uploaded to this repository: 409
    `missing_objects`. Then check that each of those large files' entries
    has the contents' size and SHA-256: 400 `bad_pack`.
-5. Apply its policy, such as refusing updates that aren't fast-forwards:
-   403 `protected_bookmark`.
+5. Apply its policy: 403 `protected_bookmark`. A host MAY refuse an update
+   that isn't a fast-forward and doesn't set `force`, and MAY limit which
+   bookmarks can be forced and by whom. `force` asks; it never overrides
+   the host's policy, step 7's check of `old`, or any other check.
 6. Make the pack's objects, reviews, and segments durable.
 7. In one atomic step: check that every bookmark's `old` still matches, that
    every `new`'s objects are still published or in this pack and its large
@@ -712,6 +719,12 @@ the pack's reviews and segments. That's how a client sends a review or a
 timeline segment for a commit that's already pushed. In step 7, if every
 bookmark already points to its `new`, the push succeeds, so a client that
 lost a response can retry.
+
+A forced update still names the bookmark's current target as `old`, so it
+replaces exactly what the client was told is there. A client learns that
+from the host's bookmarks right before the push, and may not have the commit
+itself. What only the old target reached is no longer published, unless
+another bookmark or a release holds it.
 
 The response lists every bookmark after the push:
 
