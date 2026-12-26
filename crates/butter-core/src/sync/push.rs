@@ -331,7 +331,8 @@ pub fn forget_remote(repo: &Repo, remote: &str) -> Result<Vec<String>> {
 }
 
 /// Pushes the bookmarks named `names` to `remote`. A name with no local
-/// bookmark deletes the remote's.
+/// bookmark deletes the remote's. Commits without changes or a description
+/// are refused before anything is sent.
 ///
 /// A push too large for the host goes in parts. Earlier parts are held by
 /// temporary upload bookmarks, so the real bookmarks move once, to the
@@ -438,6 +439,8 @@ fn push_unlocked(
         Some(met) => met.clone(),
         None => ancestors(repo, remote_marks.values())?,
     };
+    let unpublished = commits_to_send(repo, &new_targets, &known_commits)?;
+    check_complete(repo, &unpublished, &remote_marks)?;
     let mut uploads = resume_uploads(repo, remote, &url, client, &new_targets, &known_commits)?;
     known_commits.extend(ancestors(repo, uploads.iter().map(|(_, id)| id))?);
     let mut known_objects = HashSet::new();
@@ -456,7 +459,11 @@ fn push_unlocked(
     }
     let finding = crate::trace::span("push: find commits");
     drop(asking);
-    let commits = commits_to_send(repo, &new_targets, &known_commits)?;
+    let commits = if uploads.is_empty() {
+        unpublished
+    } else {
+        commits_to_send(repo, &new_targets, &known_commits)?
+    };
     drop(finding);
     let finding = crate::trace::span("push: find objects");
     let parts = plan_parts(repo, &commits, &known_objects)?;
@@ -1466,6 +1473,63 @@ fn commits_to_send(
         }
     }
     Ok(order)
+}
+
+/// The most commits [`check_complete`] lists.
+const MAX_LISTED: usize = 10;
+
+/// Refuses a push of `commits` if any has no changes or no description.
+/// Ones the remote already published are let through, since work built on
+/// them couldn't be pushed otherwise.
+fn check_complete(
+    repo: &Repo,
+    commits: &[(ObjectId, Commit)],
+    remote_marks: &BTreeMap<String, ObjectId>,
+) -> Result<()> {
+    let mut incomplete = Vec::new();
+    for (id, commit) in commits {
+        let unchanged = has_no_changes(repo, commit)?;
+        let undescribed = commit.description.trim().is_empty();
+        let problem = match (unchanged, undescribed) {
+            (true, true) => "no changes and no description",
+            (true, false) => "no changes",
+            (false, true) => "no description",
+            (false, false) => continue,
+        };
+        incomplete.push((id, commit, problem));
+    }
+    if incomplete.is_empty() {
+        return Ok(());
+    }
+    // `commits` may include ones behind the remote's other bookmarks, as
+    // `where_history_meets` says.
+    let published = ancestors(repo, remote_marks.values())?;
+    incomplete.retain(|(id, ..)| !published.contains(id));
+    if incomplete.is_empty() {
+        return Ok(());
+    }
+
+    let mut lines: Vec<String> = incomplete
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(id, commit, problem)| {
+            let change = commit.change_id.to_letters();
+            format!("  {} {}: {problem}", &change[..8], &id.to_hex()[..8])
+        })
+        .collect();
+    if incomplete.len() > MAX_LISTED {
+        lines.push(format!("  and {} more", incomplete.len() - MAX_LISTED));
+    }
+    Err(Error::IncompleteCommits(lines.join("\n")))
+}
+
+/// Whether a commit has the same files as its only parent. A merge joins
+/// histories, so it's never without changes.
+fn has_no_changes(repo: &Repo, commit: &Commit) -> Result<bool> {
+    match commit.parents.as_slice() {
+        [parent] => Ok(repo.read_commit(parent)?.tree == commit.tree),
+        _ => Ok(false),
+    }
 }
 
 /// The events of `change`'s timeline from `start` on, redacted for upload:

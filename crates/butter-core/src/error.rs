@@ -75,6 +75,12 @@ pub enum Error {
     Review(String),
     #[error("{0}")]
     Sync(String),
+    #[error(
+        "every pushed commit needs changes and a description, so nothing was pushed:\n{0}\n\
+         Describe a commit with `butter describe <commit>`, or drop it with \
+         `butter abandon <commit>`"
+    )]
+    IncompleteCommits(String),
     #[error("{0}")]
     Watch(String),
     #[error("{0}")]

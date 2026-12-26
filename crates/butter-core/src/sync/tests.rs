@@ -163,13 +163,20 @@ fn init_with_origin(dir: &std::path::Path, global: Option<&std::path::Path>) -> 
     repo
 }
 
+/// Records the files in the working copy and describes its commit, so it
+/// can be pushed. Returns the commit.
+fn commit_files(repo: &mut Repo) -> ObjectId {
+    snapshot(repo).unwrap();
+    let commit = repo.working_copy_commit_id().unwrap();
+    crate::rewrite::describe(repo, commit, "Change files".to_owned(), false).unwrap()
+}
+
 /// A repository with one commit holding `contents` at `path`, bookmarked
 /// as `main`. Returns the commit.
 fn repo_with_main(dir: &std::path::Path, path: &str, contents: &str) -> (Repo, ObjectId) {
     let mut repo = init_with_origin(dir, None);
     std::fs::write(dir.join(path), contents).unwrap();
-    snapshot(&mut repo).unwrap();
-    let commit = repo.working_copy_commit_id().unwrap();
+    let commit = commit_files(&mut repo);
     bookmark::set(&mut repo, "main", commit).unwrap();
     (repo, commit)
 }
@@ -1034,8 +1041,7 @@ fn repo_with_large(dir: &std::path::Path, contents: &[u8]) -> (Repo, ObjectId, O
     std::fs::write(dir.join("video.bin"), contents).unwrap();
     drop(repo);
     let mut repo = Repo::open(dir, None, &mut || {}).unwrap();
-    snapshot(&mut repo).unwrap();
-    let main = repo.working_copy_commit_id().unwrap();
+    let main = commit_files(&mut repo);
     bookmark::set(&mut repo, "main", main).unwrap();
     let large = ObjectId::hash(ObjectKind::Blob, contents);
     assert!(repo.store().contains_large(&large));
@@ -1662,8 +1668,7 @@ fn a_reviewed_timeline_is_deleted_from_the_host_and_kept_here() {
     .unwrap();
     let mut repo = init_with_origin(&root, Some(&global));
     std::fs::write(root.join("README"), "hello").unwrap();
-    snapshot(&mut repo).unwrap();
-    let main = repo.working_copy_commit_id().unwrap();
+    let main = commit_files(&mut repo);
     bookmark::set(&mut repo, "main", main).unwrap();
     let change = repo.read_commit(&main).unwrap().change_id;
     let local = timeline::events(&repo, &change).unwrap();
@@ -1766,8 +1771,7 @@ fn a_push_warns_about_a_leftover_secret_file_and_leaves_it_out() {
     std::fs::write(root.join("secret.env"), format!("TOKEN={token}\n")).unwrap();
     snapshot(&mut repo).unwrap();
     std::fs::remove_file(root.join("secret.env")).unwrap();
-    snapshot(&mut repo).unwrap();
-    let main = repo.working_copy_commit_id().unwrap();
+    let main = commit_files(&mut repo);
     bookmark::set(&mut repo, "main", main).unwrap();
     let change = repo.read_commit(&main).unwrap().change_id;
     let local = timeline::events(&repo, &change).unwrap();
@@ -2111,7 +2115,7 @@ fn repo_with_history(dir: &std::path::Path, count: usize, size: usize) -> (Repo,
         contents.resize(size, 0);
         reader.fill(&mut contents);
         std::fs::write(dir.join(format!("file{index}")), contents).unwrap();
-        snapshot(&mut repo).unwrap();
+        commit_files(&mut repo);
         crate::rewrite::new_commit(&mut repo, String::new()).unwrap();
     }
     let parent = repo
@@ -2125,7 +2129,7 @@ fn repo_with_history(dir: &std::path::Path, count: usize, size: usize) -> (Repo,
 #[test]
 fn a_push_too_large_for_the_host_goes_in_parts_held_by_upload_bookmarks() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut repo, main) = repo_with_history(dir.path(), 5, 4000);
+    let (mut repo, main) = repo_with_history(dir.path(), 5, 3900);
     let limit = 10_000;
     let script = Script::default()
         .json(200, info_with_limit(limit))
@@ -2257,7 +2261,7 @@ fn host_failure(code: &str) -> Value {
 #[test]
 fn an_interrupted_split_push_resumes_from_its_uploads() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut repo, main) = repo_with_history(dir.path(), 5, 4000);
+    let (mut repo, main) = repo_with_history(dir.path(), 5, 3900);
     // The first part goes through, then the host fails.
     let script = Script::default()
         .json(200, info_with_limit(10_000))
@@ -2309,7 +2313,7 @@ fn an_interrupted_split_push_resumes_from_its_uploads() {
 #[test]
 fn a_refused_split_push_deletes_the_uploads_it_made() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut repo, _) = repo_with_history(dir.path(), 5, 4000);
+    let (mut repo, _) = repo_with_history(dir.path(), 5, 3900);
     let script = Script::default()
         .json(200, info_with_limit(10_000))
         .echo_push()
@@ -2343,7 +2347,7 @@ fn a_refused_split_push_deletes_the_uploads_it_made() {
 fn a_split_push_signs_in_again_when_its_session_expires() {
     let dir = tempfile::tempdir().unwrap();
     // One commit per part: two uploads, then the real update.
-    let (mut repo, main) = repo_with_history(dir.path(), 3, 4000);
+    let (mut repo, main) = repo_with_history(dir.path(), 3, 3900);
     let challenge =
         json!({"challenge": "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ", "expires_in": 60});
     let session = |token: &str| json!({"token": token, "expires_in": 600, "user": "mohammad"});
@@ -2619,7 +2623,7 @@ fn a_host_answering_401_gets_at_most_one_new_sign_in_a_minute() {
 #[test]
 fn a_moved_bookmark_keeps_the_uploads_for_the_next_push() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut repo, _) = repo_with_history(dir.path(), 3, 4000);
+    let (mut repo, _) = repo_with_history(dir.path(), 3, 3900);
     let script = Script::default()
         .json(200, info_with_limit(10_000))
         .echo_push()
@@ -2690,4 +2694,107 @@ fn a_push_that_only_deletes_keeps_what_an_earlier_push_still_owes() {
     let client = Client::new(&script, base());
     push::push(&mut repo, "origin", &client, &["old".to_owned()]).unwrap();
     assert_eq!(sync_state(&repo)["pending"], json!([main.to_hex()]));
+}
+
+/// Pushes `main` to a host that takes it.
+fn push_main(repo: &mut Repo) {
+    let script = Script::default().json(200, info()).echo_push();
+    let client = Client::new(&script, base());
+    push::push(repo, "origin", &client, &["main".to_owned()]).unwrap();
+}
+
+/// The error from pushing `main`, which must not reach the host.
+fn refused_main(repo: &mut Repo) -> String {
+    let script = Script::default();
+    let client = Client::new(&script, base());
+    let error = push::push(repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(
+        matches!(error, crate::Error::IncompleteCommits(_)),
+        "{error}"
+    );
+    assert!(script.requests.borrow().is_empty());
+    error.to_string()
+}
+
+#[test]
+fn a_push_refuses_commits_without_changes_or_a_description() {
+    use crate::rewrite::{describe, new_commit};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, first) = repo_with_main(dir.path(), "a.txt", "a");
+
+    // The working copy `butter new` leaves, with neither.
+    let empty = new_commit(&mut repo, String::new()).unwrap();
+    bookmark::set(&mut repo, "main", empty).unwrap();
+    let error = refused_main(&mut repo);
+    assert!(error.contains("no changes and no description"), "{error}");
+    let change = repo.read_commit(&empty).unwrap().change_id.to_letters();
+    assert!(error.contains(&change[..8]), "{error}");
+    let first_change = repo.read_commit(&first).unwrap().change_id.to_letters();
+    assert!(!error.contains(&first_change[..8]), "{error}");
+
+    let described = describe(&mut repo, empty, "Nothing".to_owned(), false).unwrap();
+    bookmark::set(&mut repo, "main", described).unwrap();
+    let error = refused_main(&mut repo);
+    assert!(error.contains(": no changes\n"), "{error}");
+
+    // Changes with a blank description, below a commit that has both.
+    std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+    let changed = commit_files(&mut repo);
+    let blank = describe(&mut repo, changed, " \n".to_owned(), false).unwrap();
+    new_commit(&mut repo, String::new()).unwrap();
+    std::fs::write(dir.path().join("c.txt"), "c").unwrap();
+    let tip = commit_files(&mut repo);
+    bookmark::set(&mut repo, "main", tip).unwrap();
+    let error = refused_main(&mut repo);
+    assert!(error.contains(": no description\n"), "{error}");
+
+    describe(&mut repo, blank, "Add b".to_owned(), false).unwrap();
+    let tip = repo.working_copy_commit_id().unwrap();
+    bookmark::set(&mut repo, "main", tip).unwrap();
+    push_main(&mut repo);
+}
+
+#[test]
+fn a_push_takes_a_merge_with_its_first_parents_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, first) = repo_with_main(dir.path(), "a.txt", "a");
+    crate::rewrite::new_commit(&mut repo, String::new()).unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+    let second = commit_files(&mut repo);
+    let merge = Commit {
+        parents: vec![second, first],
+        change_id: butter_store::ChangeId::random(),
+        description: "Merge".to_owned(),
+        ..repo.read_commit(&second).unwrap()
+    };
+    let merge = repo.store().write(&merge).unwrap();
+    bookmark::set(&mut repo, "main", merge).unwrap();
+    push_main(&mut repo);
+}
+
+#[test]
+fn work_on_an_empty_commit_the_remote_already_has_can_be_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, first) = repo_with_main(dir.path(), "a.txt", "a");
+    let empty = crate::rewrite::new_commit(&mut repo, String::new()).unwrap();
+    crate::rewrite::new_commit(&mut repo, String::new()).unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b").unwrap();
+    let theirs = commit_files(&mut repo);
+    // Published by a client that didn't check, behind one bookmark while
+    // another is still on the commit before it.
+    repo.transact("fetch from origin", None, |view| {
+        let marks = [("main", first), ("theirs", theirs)]
+            .map(|(name, id)| (name.to_owned(), id))
+            .into();
+        view.remote_bookmarks.insert("origin".to_owned(), marks);
+        Ok(())
+    })
+    .unwrap();
+
+    crate::rewrite::new_on(&mut repo, empty, String::new()).unwrap();
+    std::fs::write(dir.path().join("c.txt"), "c").unwrap();
+    let ours = commit_files(&mut repo);
+    bookmark::set(&mut repo, "main", ours).unwrap();
+    push_main(&mut repo);
 }

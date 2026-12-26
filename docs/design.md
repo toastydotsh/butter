@@ -673,7 +673,9 @@ The toasty.sh host is written in Go from the spec, and the test vectors in
 - **Push:** `butter push` sends the bookmarks you name, with their commits,
   reviews, and timeline segments, in one zstd pack. Bookmark updates are an
   atomic compare-and-swap. Views and the operation log never leave the
-  machine.
+  machine. A commit with no changes or no description is refused before
+  anything is sent, unless the remote already has it. A merge needs only a
+  description.
 - **Published:** everything a host sends or accepts is decided by what's
   reachable from its bookmarks, never by what it happens to store, so a
   push can't read objects it wasn't given.

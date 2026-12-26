@@ -200,6 +200,9 @@ butter push -b main     # sends main, its reviews, and redacted timelines
 butter push --release v1.0   # sends a release, once its commit is on the host
 ```
 
+Every commit you push needs changes and a description; `butter push` lists any
+that don't have them and sends nothing.
+
 Pushing signs in with an SSH key. Without one configured, butter uses
 `~/.ssh/id_ed25519` if your SSH agent holds it, else the agent's only key,
 else the `~/.ssh/id_ed25519` file; `butter remote key` shows which. To
