@@ -195,7 +195,7 @@ butter syncs with hosts that implement [docs/protocol.md](docs/protocol.md):
 ```sh
 butter clone https://toasty.sh/essam/project   # a new copy, on the host's default bookmark
 butter remote add origin https://toasty.sh/essam/project
-butter fetch            # records the host's bookmarks as main@origin
+butter fetch            # updates main@origin, and main if it was on the same commit
 butter push -b main     # sends main, its reviews, and redacted timelines
 butter push --force -b main  # replaces main there, dropping commits yours lacks
 butter push --release v1.0   # sends a release, once its commit is on the host
@@ -223,9 +223,15 @@ program = "/opt/1Password/op-ssh-sign"
 Only the global config can set `agent` and `program`. A signer such as
 `op-ssh-sign` talks to its app, not to the agent, but a key named by its
 fingerprint, or chosen by default, is still looked up in the agent; give
-the key's text, or set `agent`, too. Fetching never moves
-your own bookmarks or working copies. Once a change is reviewed, the next
-push deletes its timeline from the host; your machine keeps its copy.
+the key's text, or set `agent`, too.
+
+Fetching moves your own bookmark along with the remote's if both were on the
+same commit: `main` follows `main@origin`. A bookmark that was anywhere else
+stays where it is, as does one the remote deleted, and working copies never
+move. `butter undo` moves them back.
+
+Once a change is reviewed, the next push deletes its timeline from the host;
+your machine keeps its copy.
 
 ## Development
 

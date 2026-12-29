@@ -642,9 +642,12 @@ the feature listed.
 ### What a client does with fetched bookmarks
 
 A client records fetched bookmarks as the remote's bookmarks, such as
-`main@origin`. It MUST NOT move its own bookmarks or any working copy
-because of a fetch, and SHOULD say when a remote bookmark moved to a commit
-that doesn't descend from where it was, since a host can rewrite history.
+`main@origin`. When a remote bookmark moves, the client MAY move its own
+bookmark of the same name along with it, only if that was on the commit the
+remote bookmark was on before. It MUST NOT otherwise move or delete its own
+bookmarks, or move any working copy, because of a fetch. It SHOULD say when a
+remote bookmark moved to a commit that doesn't descend from where it was,
+since a host can rewrite history.
 
 ## Push
 

@@ -39,8 +39,9 @@ enum RemoteCommand {
 
 /// Fetch a remote's bookmarks, with their commits and reviews.
 ///
-/// The remote's bookmarks are recorded as `name@remote`. Your own
-/// bookmarks and working copies never move.
+/// The remote's bookmarks are recorded as `name@remote`. Your own bookmark
+/// `name` moves along if it was on the same commit as `name@remote`, and
+/// otherwise stays where it is. Working copies never move.
 #[derive(clap::Args)]
 pub struct FetchArgs {
     /// The remote to fetch from.
@@ -397,11 +398,21 @@ pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
             ui::printable(&args.remote)
         );
         match moved.new {
-            Some(new) => println!("{name}: {}", ui::commit_line(&repo, &new)?),
+            Some(new) => {
+                let line = ui::commit_line(&repo, &new)?;
+                if moved.local_followed {
+                    println!("{}, {name}: {line}", ui::printable(&moved.name));
+                } else {
+                    println!("{name}: {line}");
+                }
+            }
             None => println!("{name}: deleted"),
         }
-        if moved.forced {
-            eprintln!("warning: {name} moved to a commit that doesn't descend from where it was");
+        if let Some(old) = moved.old.filter(|_| moved.forced) {
+            eprintln!(
+                "warning: {name} moved to a commit that doesn't descend from where it was, {}",
+                ui::short_commit_id(&old)
+            );
         }
     }
     if fetched.reviews > 0 {

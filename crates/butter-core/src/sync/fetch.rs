@@ -97,6 +97,9 @@ pub struct Moved {
     /// Whether the new commit doesn't descend from the old one, meaning the
     /// host rewrote or replaced history.
     pub forced: bool,
+    /// Whether the local bookmark of the same name was on the old commit,
+    /// and so moved to the new one too.
+    pub local_followed: bool,
 }
 
 /// The pack's limits for a fetch with `budget` decompressed bytes left.
@@ -110,7 +113,9 @@ fn fetch_limits(budget: u64) -> pack::Limits {
 }
 
 /// Fetches every bookmark of `remote`, recording them as its bookmarks.
-/// Local bookmarks and working copies never move.
+/// A local bookmark that was where the remote's bookmark of the same name
+/// was moves with it. One that was anywhere else stays, as does one whose
+/// bookmark the remote deleted. Working copies never move.
 pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
     fetch_how(repo, remote, client, false, false)
 }
@@ -338,6 +343,7 @@ fn fetch_staged(
                 old,
                 new: Some(*new),
                 forced,
+                local_followed: false,
             });
         }
     }
@@ -349,6 +355,7 @@ fn fetch_staged(
                 old: Some(*old),
                 new: None,
                 forced: false,
+                local_followed: false,
             });
         }
     }
@@ -374,6 +381,17 @@ fn fetch_staged(
             } else {
                 view.remote_bookmarks
                     .insert(remote.to_owned(), bookmarks.clone());
+            }
+            for moved in &mut fetched.moved {
+                let (Some(old), Some(new)) = (moved.old, moved.new) else {
+                    continue;
+                };
+                if let Some(local) = view.bookmarks.get_mut(&moved.name)
+                    && *local == old
+                {
+                    *local = new;
+                    moved.local_followed = true;
+                }
             }
             Ok(())
         })?;

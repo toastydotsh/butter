@@ -686,8 +686,10 @@ The toasty.sh host is written in Go from the spec, and the test vectors in
   the host scans again; fetched only when someone asks; deleted from the host
   once the change is reviewed, while the client keeps its copy. Reviewers can
   redact on the host with a signed request.
-- **Fetch:** records the host's bookmarks as `main@origin` and never moves
-  your own bookmarks or working copies.
+- **Fetch:** records the host's bookmarks as `main@origin`. Your own `main`
+  moves along if it was where `main@origin` was, even when the host rewrote
+  history, and otherwise stays, as it does when the host deletes its
+  bookmark. Working copies never move.
 
 ## Git conversion
 

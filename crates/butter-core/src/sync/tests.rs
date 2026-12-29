@@ -219,7 +219,7 @@ fn fetch_records_the_remotes_bookmarks_and_stores_their_commits() {
     assert_eq!(resolve(&repo, "main@origin").unwrap(), main);
     assert!(
         repo.view().bookmarks.is_empty(),
-        "local bookmarks never move"
+        "a fetch creates no local bookmarks"
     );
 
     let requests = script.requests.borrow();
@@ -237,6 +237,96 @@ fn fetch_records_the_remotes_bookmarks_and_stores_their_commits() {
             .iter()
             .any(|(name, _)| *name == "Authorization")
     );
+}
+
+#[test]
+fn a_local_bookmark_follows_the_remote_it_was_level_with() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (mut source, first) = repo_with_main(source_dir.path(), "README", "one");
+    crate::rewrite::new_commit(&mut source, String::new()).unwrap();
+    std::fs::write(source_dir.path().join("README"), "two").unwrap();
+    let second = commit_files(&mut source);
+    let other_dir = tempfile::tempdir().unwrap();
+    let (other, unrelated) = repo_with_main(other_dir.path(), "README", "other");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
+    let fork = BaseUrl::parse("https://toasty.sh/someone/fork").unwrap();
+    super::remote::add(&repo, "fork", &fork.url).unwrap();
+    let fetch_from = |repo: &mut Repo, remote: &str, listed: Value, pack: Option<Vec<u8>>| {
+        let script = Script::default().json(200, listed);
+        let script = match pack {
+            Some(pack) => script.pack(pack),
+            None => script,
+        };
+        let url = if remote == "fork" {
+            fork.clone()
+        } else {
+            base()
+        };
+        fetch::fetch(repo, remote, &Client::new(&script, url)).unwrap()
+    };
+    // The host's reviews never change here, so a fetch that wants no
+    // commits only lists bookmarks.
+    let listing = |main: &ObjectId| {
+        let mut listed = bookmarks_json(main);
+        listed["reviews"] = json!("same");
+        listed
+    };
+
+    fetch_from(
+        &mut repo,
+        "origin",
+        listing(&first),
+        Some(pack_of(&source, &first)),
+    );
+    bookmark::set(&mut repo, "main", first).unwrap();
+    bookmark::set(&mut repo, "topic", first).unwrap();
+    let working_copy = repo.working_copy_commit_id().unwrap();
+
+    // Another remote's bookmark, new or moving, leaves it alone.
+    fetch_from(
+        &mut repo,
+        "fork",
+        listing(&unrelated),
+        Some(pack_of(&other, &unrelated)),
+    );
+    let fetched = fetch_from(
+        &mut repo,
+        "fork",
+        listing(&second),
+        Some(pack_of(&source, &second)),
+    );
+    assert!(!fetched.moved[0].local_followed);
+    assert_eq!(repo.view().bookmarks["main"], first);
+
+    // Its own remote's takes it along, but not other names or the working
+    // copy, and one undo puts both back.
+    let fetched = fetch_from(&mut repo, "origin", listing(&second), None);
+    assert!(fetched.moved[0].local_followed);
+    assert_eq!(repo.view().bookmarks["main"], second);
+    assert_eq!(resolve(&repo, "main@origin").unwrap(), second);
+    assert_eq!(repo.view().bookmarks["topic"], first);
+    assert_eq!(repo.working_copy_commit_id().unwrap(), working_copy);
+    crate::operation::undo(&mut repo).unwrap();
+    assert_eq!(repo.view().bookmarks["main"], first);
+    assert_eq!(resolve(&repo, "main@origin").unwrap(), first);
+
+    // Rewritten history is followed too.
+    let fetched = fetch_from(&mut repo, "origin", listing(&unrelated), None);
+    assert!(fetched.moved[0].forced && fetched.moved[0].local_followed);
+    assert_eq!(repo.view().bookmarks["main"], unrelated);
+
+    // One moved locally since stays, as does one the host deleted.
+    bookmark::set(&mut repo, "main", first).unwrap();
+    let fetched = fetch_from(&mut repo, "origin", listing(&second), None);
+    assert!(!fetched.moved[0].local_followed);
+    assert_eq!(repo.view().bookmarks["main"], first);
+    bookmark::set(&mut repo, "main", second).unwrap();
+    let deleted = json!({"bookmarks": {}, "reviews": "same"});
+    let fetched = fetch_from(&mut repo, "origin", deleted, None);
+    assert_eq!(fetched.moved[0].new, None);
+    assert_eq!(repo.view().bookmarks["main"], second);
 }
 
 #[test]
